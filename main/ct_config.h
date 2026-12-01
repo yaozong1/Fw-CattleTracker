@@ -9,6 +9,7 @@
  *   ct/v1/{id}/config     运行参数（ct_cfg_t）
  *   ct/v1/{id}/stim       本机刺激许可
  *   ct/v1/all/stim        全群总闸
+ *   ct/v1/{id}/diag       GNSS 诊断（一次性命令，见 hardware_config.h 的 CT_GNSS_DIAG）
  * 每次连网收到后整条校验，通过才应用并存 NVS（namespace "ct"，key "dl"），
  * 版本号经 status.applied 回报；拒收的原因经 status.err 回报。
  *
@@ -31,6 +32,7 @@ typedef enum {
     CT_DL_CONFIG = 0,
     CT_DL_STIM,
     CT_DL_ALL_STIM,
+    CT_DL_DIAG,
 } ct_dl_topic_t;
 
 /* 最近一次被拒收的下行（status.err）。深睡保留，断电清空 */
@@ -54,5 +56,13 @@ uint32_t ct_all_stim_ver(void);
 bool     ct_stim_enabled(void);       /* 本机开关 */
 bool     ct_stim_effective(void);     /* 本机开关 AND 全群总闸（总闸没收到过 = 不拦截） */
 const ct_dl_err_t *ct_last_err(void);
+
+/* ---- GNSS 诊断（一次性命令） ----
+ * 收到新版本的 diag 只是「挂起」，由周期任务在本轮上报之后取走执行。
+ * 开始执行前调 ct_diag_mark_started() 把版本号存进 NVS：同一个版本以后再收到都忽略，
+ * 诊断中途复位也不会再跑一遍。 */
+bool     ct_diag_pending(uint32_t *ver, uint16_t *minutes);
+void     ct_diag_mark_started(uint32_t ver);
+uint32_t ct_diag_ver(void);           /* 最近一次开始执行的版本，0 = 没做过 */
 
 #endif /* CT_CONFIG_H */

@@ -43,6 +43,9 @@ time_t      ct_time_now(const char **src_out);
  * 返回 true = status 和 telemetry 都发出去了。 */
 bool        ct_report(const ct_report_t *r);
 
+/* 只发一条 status（GNSS 诊断开始 / 结束时用）。模组必须已经开机 */
+bool        ct_publish_status(void);
+
 const char *ct_reason_str(ct_reason_t r);
 
 #endif /* CT_PROTO_H */

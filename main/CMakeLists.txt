@@ -15,6 +15,7 @@ idf_component_register(
               "device_id.c"
               "ct_config.c"
               "ct_proto.c"
+              "gnss_diag.c"
        INCLUDE_DIRS ""
 )
 

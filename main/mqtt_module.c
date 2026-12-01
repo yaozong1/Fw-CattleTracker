@@ -8,6 +8,7 @@
 #include "tracking_policy.h"
 #include "device_id.h"
 #include "ct_proto.h"
+#include "gnss_diag.h"
 #include "ct_config.h"
 #include <stdio.h>
 #include <string.h>
@@ -932,7 +933,7 @@ static void modem_power_off_soft(void)
  * 改版硬件（MODEM_EN_ACTIVE_HIGH=1）之后断轨是真断：IO48 高有效直驱 U27 的 EN，
  * 深睡期间 IO48 变高阻，板上的下拉把 EN 按在地上，3.8V 轨整个休眠期都是断的。
  * 初版硬件是反的（EN 上拉到 5V0），浮空会让轨自己恢复通电，见 POWER_BUDGET.md。 */
-static void modem_power_down_full(void)
+void modem_power_down_full(void)
 {
 #if ENABLE_MQTT
     ESP_LOGI("MODEM", "Full power down: AT+QPOWD=1 ...");
@@ -1202,8 +1203,8 @@ static bool wait_for_good_fix(uint32_t timeout_ms, gnss_gga_epoch_t *out)
             last_seq = ep.seq;
             if (fix_reject_reason(&ep, why, sizeof(why)) == NULL) {
                 good_run++;
-                ESP_LOGI("GPS", "  合格 %d/%d：卫星 %d  HDOP %.1f", good_run, CT_FIX_STABLE_S,
-                         ep.sats, (double)ep.hdop);
+                ESP_LOGI("GPS", "  合格 %d/%d：卫星 %d  HDOP %.1f  EPE %.1f m", good_run, CT_FIX_STABLE_S,
+                         ep.sats, (double)ep.hdop, (double)ep.epe_h);
                 if (good_run >= CT_FIX_STABLE_S) {
                     if (out) *out = ep;
                     return true;
@@ -1640,6 +1641,20 @@ void gps_mqtt_cycle_task(void* pv)
 #endif
         /* 失败也记一次：没信号时每 check_s 重试会把电池耗光，等下一个心跳 / 动作再试 */
         track_note_report(td.report, ti.now_s);
+
+#if CT_GNSS_DIAG && ENABLE_MQTT
+        /* ---- 3b) GNSS 诊断：本轮连网收到了新的 diag 下行 ----
+         * 模组总线锁还拿着；诊断里会自己关 / 开 EG800，结束时模组是开着的，
+         * 下面第 4 步照常 QPOWD + 断轨 + 解锁。GNSS 结束时还醒着，第 4 步送回 Backup。 */
+        {
+            uint32_t dver = 0;
+            uint16_t dmin = 0;
+            if (ct_diag_pending(&dver, &dmin)) {
+                gnss_diag_run(dver, dmin);
+                woke_gnss = true;
+            }
+        }
+#endif
 
         /* ---- 4) 省电：GNSS Backup + 模组关机断轨 + 深睡 ---- */
         if (woke_gnss) {

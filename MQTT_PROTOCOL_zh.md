@@ -62,12 +62,13 @@
 | `ct/v1/{id}/stim` | 下行 | 1 | **是** | 刺激许可变更时 |
 | `ct/v1/all/stim` | 下行 | 1 | **是** | 全群刺激总闸（一键全关） |
 | `ct/v1/{id}/fence` | 下行 | 1 | **是** | 预留，格式待定（§5.4） |
+| `ct/v1/{id}/diag` | 下行 | 1 | **是** | 仅测试阶段：一次性的 GNSS 诊断（§5.5） |
 
 ### 3.1 一次连接的顺序
 
 ```
 CONNECT  （clientId = id，clean session，keepalive 60 s）
-SUBSCRIBE ct/v1/{id}/config, ct/v1/{id}/stim, ct/v1/all/stim     （QoS 1）
+SUBSCRIBE ct/v1/{id}/config, ct/v1/{id}/stim, ct/v1/all/stim, ct/v1/{id}/diag   （QoS 1）
   最多等 3 s 收 retained 消息；校验；应用；存入 NVS
 PUBLISH  ct/v1/{id}/status      （retained）—— 带上现在已生效的各项版本号
 PUBLISH  ct/v1/{id}/telemetry
@@ -108,6 +109,7 @@ DISCONNECT
 | `gps.alt` | number | 海拔（米，来自 GGA）；拿不到时省略 |
 | `gps.spd_kmh` / `gps.hdg` | number | 对地速度 / 对地航向（度） |
 | `gps.hdop` / `gps.sats` | number / int | 定位质量。后台应把 `hdop > 5` 视为不可靠 |
+| `gps.epe` / `gps.epe_v` | number（米），可选 | 模组自己估计的这一点的水平 / 垂直误差（`$PQTMEPE`，固件 ≥ 0.4.3）。模组没给就没有这个字段。正在和真实误差对照验证（2026-12），先别依赖它 |
 | `gps.ttff_s` | number | 本轮从唤醒 GNSS 到定位的耗时；`manual` 上报时省略（直接用最近一次定位，不等待） |
 | `fix_fail` | bool | 只有在尝试了定位但超时时才出现，值为 `true` |
 | `bat.mv` / `bat.soc` | int | 电池电压（mV）/ 估算电量（%） |
@@ -125,7 +127,7 @@ DISCONNECT
   "id": "CT-001", "imei": "865058080796511", "iccid": "8986…",
   "fw": "0.3.0", "hw": "Cattle_T-A",
   "boot": 7, "reset": "deepsleep",
-  "applied": { "cfg_ver": 3, "stim_ver": 2, "all_stim_ver": 1, "fence_ver": 0 },
+  "applied": { "cfg_ver": 3, "stim_ver": 2, "all_stim_ver": 1, "fence_ver": 0, "diag_ver": 0 },
   "cfg": { "heartbeat_min": 10, "motion_min_s": 300, "check_s": 60,
            "fix_timeout_s": 90, "hb_fix_timeout_s": 30, "motion_th_mg": 20 },
   "err": null
@@ -137,7 +139,8 @@ DISCONNECT
 | `reset` | 本次启动的 ESP32 复位原因：`poweron` · `deepsleep` · `sw` · `panic` · `wdt` · `brownout` · `other` |
 | `applied.*_ver` | 各类下行当前生效的版本号；`0` = 从没收到过（使用固件默认值） |
 | `cfg` | **实际生效**的配置（已补全默认值、通过校验） |
-| `err` | `null`，或最近一次被拒收的下行，例如 `{ "topic": "config", "ver": 4, "reason": "heartbeat_min must be an integer 5-1440" }`。`topic` 取值为 `config` · `stim` · `all/stim`。同一 topic 之后有消息被成功应用时清除 |
+| `err` | `null`，或最近一次被拒收的下行，例如 `{ "topic": "config", "ver": 4, "reason": "heartbeat_min must be an integer 5-1440" }`。`topic` 取值为 `config` · `stim` · `all/stim` · `diag`。同一 topic 之后有消息被成功应用时清除 |
+| `diag` | 只有编译了 GNSS 诊断（§5.5）、并且做过诊断的固件才有：进行中为 `running`，之后是最近一次诊断的汇总（存在 Flash 里）。否则没有这个字段 |
 
 因为是 retained，即使设备在睡觉，`status` 也始终保存着它最近一次的身份、固件版本和已生效的版本号。
 
@@ -205,6 +208,51 @@ DISCONNECT
 | 等待设备 | 最后发布的版本 ≠ `status.applied.<x>_ver`，设备还没重新连上 |
 | 被拒收 | `status.err.ver` == 最后发布的版本 |
 | 离线 | 超过 `1.5 × heartbeat_min` 没有 `telemetry` |
+
+### 5.5 `diag` —— GNSS 诊断（仅测试阶段）
+
+```json
+{ "ver": 4, "minutes": 30 }
+```
+
+一次性命令，不是配置。`minutes`：1 – 60。
+
+- `ver` 的处理和其他下行一样（等于 `status.applied.diag_ver` 就忽略），但版本号是在
+  **开始执行时**存下的：每个版本只跑一次，诊断途中复位也不会重跑。要再测一次就发新的 `ver`。
+- 在收到它的那次上报之后立刻开始，所以从下发到开始，最长要等一个心跳间隔。
+- 诊断期间：GNSS 一直开着（不进 Backup、不深睡），每句 GGA（每秒）记一条，每 2 秒记一次
+  逐星表（GSV/GSA），写进 Flash 分区 `diaglog`。EG800 断电，只在最后 5 分钟上电注网
+  （看 LTE 对 GNSS 的干扰）。诊断期间不做运动上报。
+- 开始时发一条 `status`，`diag.state = "running"`；结束时再发一条带汇总的 `status`。
+  诊断超过了心跳时间，所以结束后几秒内就会补一次心跳。
+- 没编译诊断的固件（`CT_GNSS_DIAG = 0`）会拒收（`status.err.topic = "diag"`）。出货固件就是这样编的。
+- retained 被清空：什么都不做。
+- 原始记录不走 MQTT，用 USB（P2）导出：`tools/diag_dump.py`。
+
+诊断结束后的 `status.diag`：
+
+```json
+"diag": { "state": "done", "ver": 4, "min": 30, "start": 1796020000,
+          "end": "ok", "dur_s": 1800, "n_epoch": 1799,
+          "ttff_s": 3.8, "snap_s": 6, "snap_err_m": 14.2,
+          "err_60s_m": 3.1, "err_300s_m": 1.9, "cep50_m": 1.4, "alt_span_m": 6.0,
+          "ref_n": 300, "ref_lat": 22.699828, "ref_lng": 114.201474,
+          "cn0_top4_off": 44.5, "cn0_top4_on": 41.0, "sats_avg": 15.3,
+          "sats_view": { "gps": 9, "gal": 7, "bds": 14, "qzss": 2 } }
+```
+
+| 字段 | 含义 |
+|---|---|
+| `state` | `running` 进行中 · `done` 完成 · `incomplete` 中途复位 / 掉电 · `error` 没有 `diaglog` 分区（要用新分区表重新烧录） |
+| `end` | `ok` · `low_battery`（低于 3.45 V 提前结束）· `flash_full` · `no_gnss`（一句 GGA 都没收到） |
+| `ttff_s` | 从 GNSS 复位到首次定位的秒数 |
+| `snap_s`、`snap_err_m` | 平时的固件会在第几秒上报（连续 3 秒合格），那一点离参考位置多远 |
+| `err_60s_m`、`err_300s_m` | 第 60 秒、第 300 秒的点离参考位置多远 |
+| `ref_lat/lng`、`ref_n` | 参考位置 = EG800 断电段最后 5 分钟的中位数位置，以及参与计算的点数 |
+| `cep50_m`、`alt_span_m` | 参考窗口内：一半的点在多少米以内；海拔最高与最低之差 |
+| `cn0_top4_off/on` | 最强 4 颗星的平均 C/N0，EG800 断电 / 开机时（dB-Hz） |
+| `sats_avg`、`sats_view` | 平均参与解算的卫星数（GGA）；每个星座最多同时跟踪到几颗 |
+| `snap_epe_m`、`epe_60s_m`、`epe_300s_m`、`epe_ref_m`、`n_epe` | 固件 ≥ 0.4.3：模组自估的水平误差（`$PQTMEPE`），分别对应 `snap_err_m` / `err_60s_m` / `err_300s_m` 同一时刻，以及参考窗口内的中位数、带 EPE 的历元数。和真实偏差对照，看 EPE 靠不靠得住 |
 
 ### 5.4 `fence` —— 预留
 

@@ -15,6 +15,7 @@ static const char *TAG = "CTCFG";
 
 #define NVS_NS      "ct"
 #define NVS_KEY_DL  "dl"
+#define NVS_KEY_DIAG "diag"         /* 诊断单独存：不改 dl_state_t，已生效的配置不受影响 */
 #define DL_MAGIC    0x43544431u     /* "CTD1"：结构体改了就换 magic，旧数据作废回默认 */
 
 /* ---------------- 默认值与范围（必须和协议 §5.1、FleetManager collar-types.ts 一致） ---------------- */
@@ -69,6 +70,10 @@ static bool       s_loaded = false;
 
 RTC_DATA_ATTR static ct_dl_err_t s_err;   /* 深睡保留，断电清空 */
 
+static uint32_t s_diag_ver;               /* NVS：最近一次开始执行的诊断版本 */
+static uint32_t s_diag_req_ver;           /* 本次连网收到、还没执行的诊断（RAM，只在本轮有效） */
+static uint16_t s_diag_req_min;
+
 static void state_defaults(void)
 {
     memset(&s_st, 0, sizeof(s_st));
@@ -99,6 +104,8 @@ void ct_cfg_load(void)
         if (nvs_get_blob(h, NVS_KEY_DL, &tmp, &sz) == ESP_OK && sz == sizeof(tmp) && tmp.magic == DL_MAGIC) {
             s_st = tmp;
         }
+        uint32_t dv = 0;
+        if (nvs_get_u32(h, NVS_KEY_DIAG, &dv) == ESP_OK) s_diag_ver = dv;
         nvs_close(h);
     }
     s_loaded = true;
@@ -106,6 +113,7 @@ void ct_cfg_load(void)
              (unsigned long)s_st.cfg.ver, s_st.cfg.heartbeat_min,
              (unsigned long)s_st.stim_ver, s_st.stim_en ? "ON" : "off",
              s_st.astim_set ? (s_st.astim_en ? "allowed" : "BLOCKED") : "未收到（不拦截）");
+    if (s_diag_ver) ESP_LOGI(TAG, "GNSS 诊断：已执行过 v%lu", (unsigned long)s_diag_ver);
 }
 
 const ct_cfg_t *ct_cfg(void)
@@ -127,6 +135,31 @@ bool     ct_stim_effective(void)
 }
 const ct_dl_err_t *ct_last_err(void) { return s_err.has ? &s_err : NULL; }
 
+uint32_t ct_diag_ver(void) { ct_cfg(); return s_diag_ver; }
+
+bool ct_diag_pending(uint32_t *ver, uint16_t *minutes)
+{
+    if (s_diag_req_ver == 0) return false;
+    if (ver) *ver = s_diag_req_ver;
+    if (minutes) *minutes = s_diag_req_min;
+    return true;
+}
+
+void ct_diag_mark_started(uint32_t ver)
+{
+    s_diag_ver = ver;
+    s_diag_req_ver = 0;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_open 失败：诊断 v%lu 没记下来，下次连网可能再跑一遍", (unsigned long)ver);
+        return;
+    }
+    if (nvs_set_u32(h, NVS_KEY_DIAG, ver) != ESP_OK || nvs_commit(h) != ESP_OK) {
+        ESP_LOGE(TAG, "NVS 写入失败（诊断版本）");
+    }
+    nvs_close(h);
+}
+
 /* ---------------- 下行处理 ---------------- */
 
 static const char *topic_name(ct_dl_topic_t t)
@@ -134,6 +167,7 @@ static const char *topic_name(ct_dl_topic_t t)
     switch (t) {
         case CT_DL_CONFIG:   return "config";
         case CT_DL_STIM:     return "stim";
+        case CT_DL_DIAG:     return "diag";
         default:             return "all/stim";
     }
 }
@@ -213,11 +247,33 @@ static void apply_switch(ct_dl_topic_t t, cJSON *o, uint32_t ver)
              ct_stim_effective() ? "ON" : "off");
 }
 
+static void apply_diag(cJSON *o, uint32_t ver)
+{
+#if CT_GNSS_DIAG
+    uint32_t m = 0;
+    bool present = false;
+    if (!get_uint(o, "minutes", 1, CT_DIAG_MIN_MAX, &m, &present) || !present) {
+        char why[64];
+        snprintf(why, sizeof(why), "minutes must be an integer 1-%d", CT_DIAG_MIN_MAX);
+        reject(CT_DL_DIAG, ver, why);
+        return;
+    }
+    s_diag_req_ver = ver;
+    s_diag_req_min = (uint16_t)m;
+    clear_err_if(CT_DL_DIAG);
+    ESP_LOGW(TAG, "收到 GNSS 诊断 v%lu：%lu 分钟（本轮上报之后开始）", (unsigned long)ver, (unsigned long)m);
+#else
+    (void)o;
+    reject(CT_DL_DIAG, ver, "diag not built into this firmware");
+#endif
+}
+
 static uint32_t applied_ver(ct_dl_topic_t t)
 {
     switch (t) {
         case CT_DL_CONFIG: return s_st.cfg.ver;
         case CT_DL_STIM:   return s_st.stim_ver;
+        case CT_DL_DIAG:   return s_diag_ver;
         default:           return s_st.astim_set ? s_st.astim_ver : 0;
     }
 }
@@ -225,6 +281,9 @@ static uint32_t applied_ver(ct_dl_topic_t t)
 void ct_downlink_apply(ct_dl_topic_t t, const char *payload, int len)
 {
     ct_cfg();
+
+    /* diag 是一次性命令：retained 被清空什么都不用做 */
+    if (t == CT_DL_DIAG && len <= 0) return;
 
     /* retained 被清空：恢复默认（协议 §5 第 4 条） */
     if (len <= 0) {
@@ -266,7 +325,8 @@ void ct_downlink_apply(ct_dl_topic_t t, const char *payload, int len)
         return;
     }
 
-    if (t == CT_DL_CONFIG) apply_config(o, ver);
-    else                   apply_switch(t, o, ver);
+    if (t == CT_DL_CONFIG)    apply_config(o, ver);
+    else if (t == CT_DL_DIAG) apply_diag(o, ver);
+    else                      apply_switch(t, o, ver);
     cJSON_Delete(o);
 }

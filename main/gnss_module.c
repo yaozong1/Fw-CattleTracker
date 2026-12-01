@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
@@ -29,15 +30,103 @@ volatile bool gnss_rmc_valid = false; // RMC: A=valid
 volatile char gnss_rmc_mode  = 0;     // RMC 模式字段 A/D/E/N，0 = 没有
 
 static gnss_gga_epoch_t s_gga;        // 最新一句 GGA（坐标 + 质量同源）
+
+/* ---- 逐星表（GSV / GSA）。gnss_task 写、别的任务读，用同一把 s_sat_mux ---- */
+volatile float gnss_pdop = 0.0f;
+volatile float gnss_vdop = 0.0f;
+static portMUX_TYPE s_sat_mux = portMUX_INITIALIZER_UNLOCKED;
+static gnss_sat_t   s_sats[GNSS_MAX_SATS];       /* 已收齐的 */
+static int          s_nsats;
+static uint32_t     s_gsv_seq;
+#define GNSS_NSYS 7
+static gnss_sat_t   s_stage[GNSS_NSYS][24];      /* 正在收的一组 GSV（每星座最多 24 颗） */
+static int          s_stage_n[GNSS_NSYS];
+static uint8_t      s_used[GNSS_NSYS][12];       /* 每星座最近一句 GSA 的解算卫星；[0] = 没标星座 */
+static uint8_t      s_used_n[GNSS_NSYS];
 static portMUX_TYPE     s_gga_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* 最新一句 $PQTMEPE（gnss_task 写，同一把锁）。EPE 没有自己的时间戳，按收到时刻配给 GGA：
+ * 2.5 s 内收到过就附上，否则 -1。和 GGA 最多差一个定位周期（1 s），够用 */
+static float      s_epe_h = -1.0f, s_epe_v = -1.0f;
+static TickType_t s_epe_tick;
+volatile uint32_t gnss_epe_count = 0;
 
 bool gnss_get_gga_epoch(gnss_gga_epoch_t *out)
 {
     if (!out) return false;
     taskENTER_CRITICAL(&s_gga_mux);
     *out = s_gga;
+    bool fresh = gnss_epe_count && (xTaskGetTickCount() - s_epe_tick) < pdMS_TO_TICKS(2500);
+    out->epe_h = fresh ? s_epe_h : -1.0f;
+    out->epe_v = fresh ? s_epe_v : -1.0f;
     taskEXIT_CRITICAL(&s_gga_mux);
     return out->seq != 0;
+}
+
+/* ---- 打开 $PQTMEPE 的状态机（只在 gnss_task 里推进） ---- */
+static volatile bool s_epe_req;          /* 有人要求（重新）打开 */
+static TickType_t    s_epe_sent_tick;    /* 0 = 这轮还没发 */
+static uint32_t      s_epe_seen_at_send;
+static int           s_epe_tries;
+
+void gnss_request_epe(void)
+{
+    s_epe_req = true;
+}
+
+/* gnss_task 每收到一句校验和正确的 NMEA 调一次：模组肯定已经起来了，可以发命令 */
+static void epe_cfg_poll(void)
+{
+    if (!s_epe_req) return;
+    TickType_t now = xTaskGetTickCount();
+    if (s_epe_sent_tick == 0) {
+        s_epe_tries = 0;
+    } else if (gnss_epe_count != s_epe_seen_at_send) {
+        s_epe_req = false;               /* 已经在出了 */
+        s_epe_sent_tick = 0;
+        return;
+    } else if ((now - s_epe_sent_tick) < pdMS_TO_TICKS(3000)) {
+        return;
+    } else if (s_epe_tries >= 3) {
+        ESP_LOGW(TAG, "打开 $PQTMEPE 3 次都没收到输出，放弃（本次唤醒没有 EPE）");
+        s_epe_req = false;
+        s_epe_sent_tick = 0;
+        return;
+    }
+    s_epe_tries++;
+    s_epe_seen_at_send = gnss_epe_count;
+    s_epe_sent_tick = now ? now : 1;
+    gnss_send_nmea_cs("PQTMCFGMSGRATE,W,PQTMEPE,1,2");
+    GNSS_PARSE_LOG("发 $PQTMCFGMSGRATE,W,PQTMEPE,1,2（第 %d 次）", s_epe_tries);
+}
+
+/* $PQTMEPE,1,<Hori>,<Vert>  或  $PQTMEPE,2,<N>,<E>,<Down>,<2D>,<3D> */
+static void parse_epe(const char *line)
+{
+    char tmp[96];
+    strncpy(tmp, line, sizeof(tmp) - 1); tmp[sizeof(tmp) - 1] = '\0';
+    char *star = strchr(tmp, '*');
+    if (star) *star = '\0';
+    char *f[8] = {0};
+    int n = 0;
+    for (char *p = tmp, *tok; n < 8 && (tok = strsep(&p, ",")) != NULL; ) f[n++] = tok;
+    if (n < 4) return;
+    float h = -1.0f, v = -1.0f;
+    if (f[1][0] == '1' && n >= 4) {
+        h = (float)atof(f[2]);
+        v = (float)atof(f[3]);
+    } else if (f[1][0] == '2' && n >= 6) {
+        h = (float)atof(f[5]);           /* 2D */
+        v = (float)atof(f[4]);           /* Down */
+    } else {
+        return;
+    }
+    taskENTER_CRITICAL(&s_gga_mux);
+    s_epe_h = h;
+    s_epe_v = v;
+    s_epe_tick = xTaskGetTickCount();
+    gnss_epe_count++;
+    taskEXIT_CRITICAL(&s_gga_mux);
 }
 
 // TTFF（首次定位用时）测量标志
@@ -654,6 +743,7 @@ void gnss_lp_probe_run(void)
 bool gnss_wake_from_standby2(void)
 {
     ESP_LOGI(TAG, "===== GNSS wake-up =====");
+    gnss_request_epe();                  /* 模组重启后配置可能没了：起来后重新打开 $PQTMEPE */
     TickType_t t0 = xTaskGetTickCount();
     uint32_t lines_before = gnss_lines_seen;
     const char *method = "";
@@ -772,6 +862,93 @@ static double nmea_coord_to_deg(const char* s, char hemi, bool is_lat)
     double deg_val = deg + minutes / 60.0;
     if ((is_lat && (hemi == 'S')) || (!is_lat && (hemi == 'W'))) deg_val = -deg_val;
     return deg_val;
+}
+
+/* "$...*hh"：$ 和 * 之间按字节异或，和 hh 比。没有 '*' 的句子不判（当作通过） */
+volatile uint32_t gnss_bad_cs = 0;
+static bool nmea_checksum_ok(const char *line)
+{
+    const char *star = strchr(line, '*');
+    if (!star) return true;
+    if (!isxdigit((unsigned char)star[1]) || !isxdigit((unsigned char)star[2])) return false;
+    uint8_t cs = 0;
+    for (const char *p = line + 1; p < star; ++p) cs ^= (uint8_t)*p;
+    char hex[3] = { star[1], star[2], 0 };
+    return cs == (uint8_t)strtoul(hex, NULL, 16);
+}
+
+/* talker → 星座号。GN（混合）返回 0，由 GSA 的 system ID 字段决定 */
+static uint8_t talker_sys(const char *line)
+{
+    char a = line[1], b = line[2];
+    if (a == 'G' && b == 'P') return 1;
+    if (a == 'G' && b == 'L') return 2;
+    if (a == 'G' && b == 'A') return 3;
+    if ((a == 'G' && b == 'B') || (a == 'B' && b == 'D')) return 4;
+    if (a == 'G' && b == 'Q') return 5;
+    if (a == 'G' && b == 'I') return 6;
+    return 0;
+}
+
+static bool prn_used(uint8_t sys, uint8_t prn)
+{
+    for (int k = 0; k < s_used_n[sys]; ++k) if (s_used[sys][k] == prn) return true;
+    for (int k = 0; k < s_used_n[0]; ++k)   if (s_used[0][k] == prn) return true;   /* 没标星座的 GSA */
+    return false;
+}
+
+/* $xxGSV,<总句数>,<句号>,<可见数>,{<PRN>,<仰角>,<方位>,<C/N0>}x1..4[,<signal ID>]*hh */
+void gnss_parse_gsv(const char *nmea)
+{
+    uint8_t sys = talker_sys(nmea);
+    if (sys == 0 || sys >= GNSS_NSYS) return;
+    char tmp[128];
+    strncpy(tmp, nmea, sizeof(tmp) - 1); tmp[sizeof(tmp) - 1] = '\0';
+    char *f[24] = {0};
+    int n = nmea_split_fields(tmp, f, 24);
+    if (n < 4) return;
+    int total = atoi(f[1]), num = atoi(f[2]);
+    if (total <= 0 || num <= 0 || num > total) return;
+
+    if (num == 1) s_stage_n[sys] = 0;
+    int groups = (n - 4) / 4;
+    for (int g = 0; g < groups && g < 4; ++g) {
+        const char *sp = f[4 + g * 4], *se = f[5 + g * 4], *sa = f[6 + g * 4], *sc = f[7 + g * 4];
+        if (!sp || !*sp) continue;
+        if (s_stage_n[sys] >= 24) break;
+        gnss_sat_t *t = &s_stage[sys][s_stage_n[sys]++];
+        t->sys  = sys;
+        t->prn  = (uint8_t)atoi(sp);
+        t->elev = (se && *se) ? (int8_t)atoi(se) : -1;
+        t->az   = (sa && *sa) ? (uint16_t)atoi(sa) : 0xFFFF;
+        t->cn0  = (sc && *sc) ? (uint8_t)atoi(sc) : 0;
+        t->used = false;
+    }
+    if (num != total) return;
+
+    /* 这个星座收齐了：替换表里这个星座的条目 */
+    taskENTER_CRITICAL(&s_sat_mux);
+    int w = 0;
+    for (int r = 0; r < s_nsats; ++r) if (s_sats[r].sys != sys) s_sats[w++] = s_sats[r];
+    for (int k = 0; k < s_stage_n[sys] && w < GNSS_MAX_SATS; ++k) s_sats[w++] = s_stage[sys][k];
+    s_nsats = w;
+    s_gsv_seq++;
+    if (s_gsv_seq == 0) s_gsv_seq = 1;
+    taskEXIT_CRITICAL(&s_sat_mux);
+}
+
+int gnss_get_sats(gnss_sat_t *out, int max, uint32_t *gsv_seq)
+{
+    int n;
+    taskENTER_CRITICAL(&s_sat_mux);
+    n = s_nsats < max ? s_nsats : max;
+    for (int i = 0; i < n; ++i) {
+        out[i] = s_sats[i];
+        out[i].used = prn_used(out[i].sys, out[i].prn);
+    }
+    if (gsv_seq) *gsv_seq = s_gsv_seq;
+    taskEXIT_CRITICAL(&s_sat_mux);
+    return n;
 }
 
 void gnss_parse_and_log_rmc(const char* nmea)
@@ -949,6 +1126,23 @@ void gnss_parse_and_log_gsa(const char* nmea)
 
     int dim = fields[2] ? atoi(fields[2]) : 0; // 1=无,2=2D,3=3D
     float hdop = (count > 16 && fields[16]) ? (float)atof(fields[16]) : 0.0f;
+
+    /* 字段 3..14 = 参与解算的卫星，15 PDOP，17 VDOP，18 = system ID（NMEA 4.10，可能没有） */
+    if (count > 15 && fields[15] && fields[15][0]) gnss_pdop = (float)atof(fields[15]);
+    if (count > 17 && fields[17] && fields[17][0]) gnss_vdop = (float)atof(fields[17]);
+    {
+        uint8_t sys = (count > 18 && fields[18] && fields[18][0]) ? (uint8_t)atoi(fields[18]) : talker_sys(line);
+        if (sys < GNSS_NSYS) {
+            uint8_t list[12], n = 0;
+            for (int k = 3; k <= 14 && k < count; ++k) {
+                if (fields[k] && fields[k][0]) list[n++] = (uint8_t)atoi(fields[k]);
+            }
+            taskENTER_CRITICAL(&s_sat_mux);
+            memcpy(s_used[sys], list, n);
+            s_used_n[sys] = n;
+            taskEXIT_CRITICAL(&s_sat_mux);
+        }
+    }
 
     gnss_dim = dim;
     if (hdop > 0.0f) gnss_hdop = hdop;
@@ -1160,13 +1354,29 @@ void gnss_task(void* pv)
                             ESP_LOGI(TAG, "ACK PMTK225");
                         }
                         // 基于句型选择性解析，避免误判
-                        if (line[0] == '$' && line_len > 6 && line[6] == ',') {
+                        /* 校验和不对的整句丢掉（2026-11-30）：UART 丢字节时，残句的字段会错位，
+                         * 以前照样解析，可能把错的坐标当成一次定位 */
+                        if (line[0] == '$' && line_len > 6 && line[6] == ',' && !nmea_checksum_ok(line)) {
+                            gnss_bad_cs++;
+                            GNSS_PARSE_LOG("丢弃校验和错误的语句：%s", line);
+                        } else if (line[0] == '$' && strncmp(line, "$PQTM", 5) == 0) {
+                            if (!nmea_checksum_ok(line)) {
+                                gnss_bad_cs++;
+                            } else if (strncmp(line, "$PQTMEPE,", 9) == 0) {
+                                parse_epe(line);
+                            } else if (strncmp(line, "$PQTMCFGMSGRATE,", 16) == 0) {
+                                ESP_LOGI(TAG, "模组回复：%s", line);
+                            }
+                        } else if (line[0] == '$' && line_len > 6 && line[6] == ',') {
+                            epe_cfg_poll();
                             if (line[3] == 'R' && line[4] == 'M' && line[5] == 'C') {
                                 gnss_parse_and_log_rmc(line);
                             } else if (line[3] == 'G' && line[4] == 'G' && line[5] == 'A') {
                                 gnss_parse_and_log_gga(line);
                             } else if (line[3] == 'G' && line[4] == 'S' && line[5] == 'A') {
                                 gnss_parse_and_log_gsa(line);
+                            } else if (line[3] == 'G' && line[4] == 'S' && line[5] == 'V') {
+                                gnss_parse_gsv(line);
                             }
                         }
                     }

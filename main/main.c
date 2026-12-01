@@ -21,6 +21,7 @@
 #include "fence_bench.h"
 #include "device_id.h"
 #include "ct_config.h"
+#include "gnss_diag.h"
 
 static const char *TAG = "APP";
 
@@ -155,6 +156,10 @@ void app_main(void)
     /* 1.0 只在上电 / 复位时：10 秒串口窗口，可写设备编号（id CT-001）。
      * 放在 gpio_init() 之后，围栏引脚已经是安全态 */
     if (cold_boot) {
+#if CT_GNSS_DIAG
+        /* P2 接着电脑才会停下来等（没接 1.5 s 内就返回）：导出 GNSS 诊断记录 */
+        gnss_diag_usb_window(CT_DIAG_USB_WINDOW_MS);
+#endif
         devid_console_window(CT_PROVISION_WINDOW_MS);
     }
 

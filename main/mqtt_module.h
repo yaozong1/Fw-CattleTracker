@@ -82,6 +82,8 @@ bool modem_debug_hold_active(void);
 bool publish_gps_payload(void);
 bool publish_battery_payload(void);
 void modem_power_cycle(void);
+/* QPOWD 正常关机 + 断 3.8V 轨（GNSS 诊断前段要让 EG800 彻底安静） */
+void modem_power_down_full(void);
 
 // GPS+MQTT周期任务
 void gps_mqtt_cycle_task(void* pv);

@@ -72,12 +72,13 @@ cannot change. `stim.enabled = false` always wins.
 | `ct/v1/{id}/stim` | down | 1 | **yes** | whenever the stimulus permission changes |
 | `ct/v1/all/stim` | down | 1 | **yes** | herd-wide stimulus kill switch |
 | `ct/v1/{id}/fence` | down | 1 | **yes** | reserved — format TBD (§5.4) |
+| `ct/v1/{id}/diag` | down | 1 | **yes** | test phase only: one-shot GNSS diagnostic (§5.5) |
 
 ### 3.1 One connection, in order
 
 ```
 CONNECT  (clientId = id, clean session, keepalive 60 s)
-SUBSCRIBE ct/v1/{id}/config, ct/v1/{id}/stim, ct/v1/all/stim     (QoS 1)
+SUBSCRIBE ct/v1/{id}/config, ct/v1/{id}/stim, ct/v1/all/stim, ct/v1/{id}/diag   (QoS 1)
   wait ≤ 3 s for retained messages; validate; apply; save to NVS
 PUBLISH  ct/v1/{id}/status      (retained)  — includes the versions now applied
 PUBLISH  ct/v1/{id}/telemetry
@@ -119,6 +120,7 @@ acknowledgement of what the device is now running.
 | `gps.alt` | number | metres above MSL (from GGA); omitted if unavailable |
 | `gps.spd_kmh` / `gps.hdg` | number | ground speed, course over ground (deg) |
 | `gps.hdop` / `gps.sats` | number / int | fix quality — backend should treat `hdop > 5` as unreliable |
+| `gps.epe` / `gps.epe_v` | number (m), optional | the module's own estimate of the horizontal / vertical error of this fix (`$PQTMEPE`, fw ≥ 0.4.3). Absent when the module gave none. Being validated against real error (2026-12) — do not rely on it yet |
 | `gps.ttff_s` | number | time from GNSS wake to fix this cycle; omitted for `manual` reports (position taken from the last fix, no wait) |
 | `fix_fail` | bool | present and `true` only when a fix was attempted and timed out |
 | `bat.mv` / `bat.soc` | int | battery voltage (mV) / estimated state of charge (%) |
@@ -136,7 +138,7 @@ acknowledgement of what the device is now running.
   "id": "CT-001", "imei": "865058080796511", "iccid": "8986…",
   "fw": "0.3.0", "hw": "Cattle_T-A",
   "boot": 7, "reset": "deepsleep",
-  "applied": { "cfg_ver": 3, "stim_ver": 2, "all_stim_ver": 1, "fence_ver": 0 },
+  "applied": { "cfg_ver": 3, "stim_ver": 2, "all_stim_ver": 1, "fence_ver": 0, "diag_ver": 0 },
   "cfg": { "heartbeat_min": 10, "motion_min_s": 300, "check_s": 60,
            "fix_timeout_s": 90, "hb_fix_timeout_s": 30, "motion_th_mg": 20 },
   "err": null
@@ -148,7 +150,8 @@ acknowledgement of what the device is now running.
 | `reset` | ESP32 reset reason of this boot: `poweron` · `deepsleep` · `sw` · `panic` · `wdt` · `brownout` · `other` |
 | `applied.*_ver` | version of each downlink currently in effect; `0` = never received (using firmware defaults) |
 | `cfg` | the **effective** configuration (after defaults and validation) |
-| `err` | `null`, or `{ "topic": "config", "ver": 4, "reason": "heartbeat_min must be an integer 5-1440" }` for the last rejected downlink. `topic` is `config` · `stim` · `all/stim`. Cleared when a later message on the same topic is applied |
+| `err` | `null`, or `{ "topic": "config", "ver": 4, "reason": "heartbeat_min must be an integer 5-1440" }` for the last rejected downlink. `topic` is `config` · `stim` · `all/stim` · `diag`. Cleared when a later message on the same topic is applied |
+| `diag` | only on firmware built with the GNSS diagnostic (§5.5), and only once a diagnostic has been run: `running` while it runs, then the summary of the last one (kept in flash). Absent otherwise |
 
 Because it is retained, `status` always holds the device's latest known
 identity, firmware and applied versions — even while it sleeps.
@@ -231,6 +234,55 @@ report. Backend effect: a collar in a dead zone goes "offline" after
 | Pending | published version ≠ `status.applied.<x>_ver`, device not yet reconnected |
 | Rejected | `status.err.ver` == version last published |
 | Offline | no `telemetry` for `1.5 × heartbeat_min` |
+
+### 5.5 `diag` — GNSS diagnostic (test phase only)
+
+```json
+{ "ver": 4, "minutes": 30 }
+```
+
+A one-shot command, not a setting. `minutes`: 1 – 60.
+
+- Handled like the other downlinks for `ver` (equal to `status.applied.diag_ver`
+  → ignore), but the version is stored **when the run starts**: each version runs
+  once, a reset during the run does not restart it. To run again, publish a new `ver`.
+- Starts right after the report in which it was received (so up to one heartbeat
+  interval after publishing).
+- During the run: GNSS stays on (no Backup, no deep sleep), one record per GGA
+  (1 Hz) and the per-satellite table (GSV/GSA) every 2 s go to the flash
+  partition `diaglog`. EG800 is powered off except for the last 5 minutes
+  (to see LTE interference on GNSS). No motion reports during the run.
+- Start: one `status` with `diag.state = "running"`. End: one `status` with the summary.
+  The next heartbeat follows within a few seconds (the run overran it).
+- Firmware built without the diagnostic (`CT_GNSS_DIAG = 0`) rejects it
+  (`status.err.topic = "diag"`). Production firmware is built that way.
+- Empty retained payload: nothing happens.
+- The raw log is read over USB (P2), not over MQTT: `tools/diag_dump.py`.
+
+`status.diag` after a run:
+
+```json
+"diag": { "state": "done", "ver": 4, "min": 30, "start": 1796020000,
+          "end": "ok", "dur_s": 1800, "n_epoch": 1799,
+          "ttff_s": 3.8, "snap_s": 6, "snap_err_m": 14.2,
+          "err_60s_m": 3.1, "err_300s_m": 1.9, "cep50_m": 1.4, "alt_span_m": 6.0,
+          "ref_n": 300, "ref_lat": 22.699828, "ref_lng": 114.201474,
+          "cn0_top4_off": 44.5, "cn0_top4_on": 41.0, "sats_avg": 15.3,
+          "sats_view": { "gps": 9, "gal": 7, "bds": 14, "qzss": 2 } }
+```
+
+| Field | Meaning |
+|---|---|
+| `state` | `running` · `done` · `incomplete` (reset / power loss during the run) · `error` (no `diaglog` partition: reflash with the new partition table) |
+| `end` | `ok` · `low_battery` (stopped below 3.45 V) · `flash_full` · `no_gnss` (no GGA at all) |
+| `ttff_s` | seconds from the GNSS reset to the first fix |
+| `snap_s`, `snap_err_m` | when the normal firmware would have reported (3 consecutive good seconds) and how far that point is from the reference |
+| `err_60s_m`, `err_300s_m` | distance from the reference at 60 s and 300 s |
+| `ref_lat/lng`, `ref_n` | reference = median position over the last 5 minutes with EG800 off, and the number of points in it |
+| `cep50_m`, `alt_span_m` | inside the reference window: half the points within this distance; highest − lowest altitude |
+| `cn0_top4_off/on` | mean C/N0 of the 4 strongest satellites, EG800 off / on (dB-Hz) |
+| `sats_avg`, `sats_view` | mean satellites used (GGA); most satellites tracked at once per constellation |
+| `snap_epe_m`, `epe_60s_m`, `epe_300s_m`, `epe_ref_m`, `n_epe` | fw ≥ 0.4.3: the module's estimated horizontal error (`$PQTMEPE`) at the same moments as `snap_err_m` / `err_60s_m` / `err_300s_m`, its median inside the reference window, and how many epochs carried an EPE. Compare against the real errors to see whether EPE can be trusted |
 
 ### 5.4 `fence` — reserved
 

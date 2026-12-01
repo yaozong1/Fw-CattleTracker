@@ -5,7 +5,7 @@ ESP32-S3 牛羊项圈：GNSS 定位 + LTE 上报 + 电子围栏高压块。
 
 > 新会话从这里开始。按需读第 6 节的文档索引，不用一次全读。
 >
-> **最后核对：2026-11-26 / 分支 `p1-ext1-wake`**（ext1 唤醒上板验证后更新）
+> **最后核对：2026-12-01 / 分支 `p1-ext1-wake`**（GNSS 诊断加 EPE，固件 0.4.3-p1）
 
 ---
 
@@ -34,7 +34,62 @@ ESP32-S3 牛羊项圈：GNSS 定位 + LTE 上报 + 电子围栏高压块。
 | c62d140 | 六个 config 参数改成白话说明（协议表、默认值注释、开机日志），字段名不变 |
 | ec66433 | 唤醒原因分清【心跳定时器】/【冷却定时器】/【加速度计中断】（睡前把睡法记在 RTC） |
 
-**2026-11-27：定位质量过滤（固件 0.4.1-p1，编译通过，未上板）**
+**2026-12-01：EPE 验证（固件 0.4.3-p1，编译通过，未上板）**
+
+- 每次 GNSS 唤醒后，`$PQTMCFGMSGRATE,W,PQTMEPE,1,2` 打开模组自估误差输出（V2）。
+  - 等模组输出第一句有效 NMEA 再发；3 s 没收到 EPE 就重发，最多 3 次。
+  - 原因：手册说 Backup 下「配置不全部保留」。
+- `$PQTMEPE` 的 2D 误差和 Down 误差按收到的时刻附到 GGA 历元上（`gnss_gga_epoch_t.epe_h/epe_v`，2.5 s 内没收到就是 -1）。
+- 用到 EPE 的地方：
+  - 诊断记录 fmt 2：历元记录 28 B → 32 B，多了 epe_h、epe_v。导出 CSV 的 E 行末尾多两列。fmt 1 的旧记录照样能导出。
+  - 诊断汇总：在上报点、60 s、300 s 三个时刻的 EPE，以及参考窗口 EPE 的中位数。
+  - telemetry `gps.epe`、`gps.epe_v`。
+  - 定位时「合格 n/3」那行日志带上 EPE。
+- **上报规则没改**，这一版只是为了把 EPE 和真实偏差放在一起对照。
+- 顺带修正：诊断里打开 GSV 用错了命令（`$PAIR062` 是别家模组的），改成 `$PQTMCFGMSGRATE,W,GSV,1`。
+- 所有 `$PQTM` 语句也先验校验和。
+
+已有的两次 25 min 诊断（都是 0.4.2，没有 EPE）：
+
+| | 11-30 夜间，原天线 | 12-01 早晨，寒武纪天线 |
+|---|---|---|
+| 快照（7–8 s）偏差 | 37 m | 11 m |
+| 300 s 偏差 | 14 m | 1.6 m |
+| SBAS 开始生效 | 219 s | 33 s |
+| 诊断后心跳快照 | 中位 15 m | 中位 13 m |
+
+- 寒武纪天线（24.6 dB）几乎收不到北斗（12 颗 → 2 颗），C/N0 也低了约 4 dB。
+- 两次的收敛参考点相差约 10 m，测试位置是否相同待确认。
+
+**2026-11-30：GNSS 诊断（固件 0.4.2-p1，已上板）—— 新分区表，必须有线烧录一次**
+
+起因：静止时位置漂得很厉害，而且和信号好坏无关。
+- 11-27 车里停 2 h（每 5 min 心跳）：8 颗星、HDOP 2.0，CEP50 15 m，海拔跳 80 m。
+- 11-29 车顶空旷：15 颗星、HDOP 0.9，CEP50 仍有 12.5 m，最大 39 m，海拔跳 150 m。
+- 误差和 HDOP、卫星数都不相关，随时间也不收敛。
+
+怀疑每次只开约 4 s 的快照定位一直在用旧星历（收一份新星历要连续开约 30 s），也可能是出点太早。
+天线：Cirocomm 25×25 有源贴片，GPS L1 + 北斗 B1，LNA 28 dB / ≤20 mA，不含 GLONASS。
+
+诊断流程：
+- FleetManager 下发 `ct/v1/{id}/diag {"ver":n,"minutes":30}`，项圈在那轮上报之后开始。
+- GNSS 连续开 30 min，每秒一条 GGA 历元，每 2 s 一次逐星（GSV/GSA，含 C/N0），写进 Flash 分区 `diaglog`。
+- 前 25 min EG800 断电，最后 5 min 上电注网，用来看 LTE 干扰。
+- 开始和结束各发一条 status；结束那条带汇总（`status.diag`，见 MQTT_PROTOCOL §5.5）。
+- 每个 ver 只跑一次，记在 NVS key `diag`。
+- 原始数据：P2 接电脑，运行 `python tools/diag_dump.py COMx`。脚本会经 USB 复位板子，开机 15 s 窗口里发 `dump` 存成 CSV。
+- 编译开关 `CT_GNSS_DIAG`，出货前改 0。
+
+顺带改的：
+- 所有 NMEA 先验校验和，错的整句丢掉。以前没验，UART 丢字节可能解析出错位的坐标。
+- GSA 多解析了 PDOP、VDOP 和参与解算的卫星列表。
+
+要看的结果：
+- 诊断时位置能不能收敛到几米。如果能，再看收敛前后各花了多久。
+- 诊断之后的几次心跳有没有变准，过几个小时会不会又变差。这两条是星历老化的证据。
+- C/N0：强星应该在 40 dB-Hz 以上；对比 EG800 断电和上电两段。
+
+**2026-11-27：定位质量过滤（固件 0.4.1-p1，已上板）**
 
 11-26 户外实测发现跳点：#48 RMC 已是 A 但 GGA 0 颗卫星 / HDOP 99.99，位置偏 600 m；
 #56、#62 只有 3 颗卫星，偏 300~400 m。原因：以前看到 RMC=A 就收工，坐标取 RMC、HDOP/卫星数取「最近一句 GGA」。
@@ -282,7 +337,8 @@ IO13(围栏 TRIG) 这种没有外部下拉的"动作"脚，等于主动置位。
 | `gnss_module.c` | LC760Z：NMEA 解析、Backup 进出 |
 | `mqtt_module.c` | EG800 AT 收发、注网、MQTT 发布（`mqtt_publish_ex` QoS1 + retain）、订阅收下行（`mqtt_subscribe_collect`）、周期任务 |
 | `ct_proto.c` | ct/v1 协议：status / telemetry 的 JSON（cJSON）、UTC 校时、单调时钟、seq |
-| `ct_config.c` | 运行配置 `ct_cfg()` + 下行校验应用（config / stim / all/stim，存 NVS key `dl`）。**只管许可，不调用任何放电函数** |
+| `ct_config.c` | 运行配置 `ct_cfg()` + 下行校验应用（config / stim / all/stim，存 NVS key `dl`；diag 存 key `diag`）。**只管许可，不调用任何放电函数** |
+| `gnss_diag.c` | GNSS 诊断（`CT_GNSS_DIAG`）：连续记录到 Flash 分区 `diaglog`、status 汇总、上电 USB 导出窗口。PC 端 `tools/diag_dump.py` |
 | `device_id.c` | 设备编号（NVS）、上电计数、上电 10 秒串口窗口 |
 | `gpio_module.c` | 引脚初始化、围栏引脚安全态、电源控制 |
 | `fence_bench.c` | 围栏台架控制台（`FENCE_BENCH=1` 才编译） |
@@ -299,7 +355,9 @@ IO13(围栏 TRIG) 这种没有外部下拉的"动作"脚，等于主动置位。
 
 **硬件**
 
-- 分区表改双 OTA 槽 + flash 配置 2MB → 8MB（需要有线全擦重烧一次）
+- 分区表改双 OTA 槽 + flash 配置 2MB → 8MB（需要有线全擦重烧一次）。
+  现在是 `partitions.csv`（2026-11-30）：nvs / phy / factory 和 IDF 默认单 App 一模一样，后面 960 KB 给 `diaglog`；
+  改 OTA 时整体重排，`diaglog` 可以缩小或去掉
 - 高压侧加电压分压抽头到 ADC（现在固件对 C51 电压是瞎的）
 - `MODEM_EN` 在 IO48（>21，深睡浮空 → 3.8V 轨自己通电），建议挪到 RTC GPIO
 
@@ -313,7 +371,7 @@ IO13(围栏 TRIG) 这种没有外部下拉的"动作"脚，等于主动置位。
 6. 蜂窝 OTA（EG800 走 `AT+QHTTP*`，需要二进制安全的 UART 路径 + 打开硬件流控）
 7. NimBLE GATT + NVS 配置层，之后是 Flutter App（另一个会话在做 APK）
 
-> 出货前的开关检查：`FENCE_BENCH = 0`、`SELFTEST = 0`、`P0_BENCH` 不存在或为 0。
+> 出货前的开关检查：`FENCE_BENCH = 0`、`SELFTEST = 0`、`P0_BENCH` 不存在或为 0、`CT_GNSS_DIAG = 0`。
 > 节奏参数改 `CT_CFG_*` 默认值，或下行做好后由服务器下发。
 
 **测试**

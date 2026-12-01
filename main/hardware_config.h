@@ -812,7 +812,7 @@
  * 业务代码通过 ct_cfg() 取值，不直接用这些宏。
  * ========================================================================== */
 #ifndef CT_FW_VERSION
-#define CT_FW_VERSION "0.4.1-p1"
+#define CT_FW_VERSION "0.4.3-p1"
 #endif
 
 /* ---- 深睡唤醒方式 ----
@@ -871,6 +871,33 @@
 /* 上电 / 复位时开放的串口窗口（写设备编号用），深睡唤醒不开。0 = 关掉 */
 #ifndef CT_PROVISION_WINDOW_MS
 #define CT_PROVISION_WINDOW_MS 10000
+#endif
+
+/* ==================== GNSS 诊断（2026-11-30，gnss_diag.c） ====================
+ * 查静止漂移用。FleetManager 下发 ct/v1/{id}/diag {"ver":n,"minutes":m}，项圈在那一轮
+ * 上报之后进入诊断：GNSS 连续开 m 分钟（不进 Backup、不深睡），每秒记一条 GGA 历元、
+ * 每 CT_DIAG_SAT_EVERY_S 秒记一次逐星数据（GSV/GSA：星座、编号、仰角、方位、C/N0、是否参与解算）
+ * 到 Flash 分区 diaglog。前 m-5 分钟 EG800 断电，最后 5 分钟上电注网（看 LTE 对 GNSS 的影响）。
+ * 结束后 status 里带汇总，回到正常循环。数据用 P2（USB）导出：复位后 15 s 内输入 dump。
+ * 每个 ver 只执行一次（存 NVS），中途复位不续跑。
+ * 0 = 不编译诊断代码，收到 diag 下行回拒收。出货前改 0。 */
+#ifndef CT_GNSS_DIAG
+#define CT_GNSS_DIAG 1
+#endif
+#ifndef CT_DIAG_MIN_MAX
+#define CT_DIAG_MIN_MAX 60            // 下发分钟数上限
+#endif
+#ifndef CT_DIAG_MODEM_LAST_MIN
+#define CT_DIAG_MODEM_LAST_MIN 5      // 最后几分钟给 EG800 上电注网；总时长不超过这个数时全程断电
+#endif
+#ifndef CT_DIAG_SAT_EVERY_S
+#define CT_DIAG_SAT_EVERY_S 2         // 逐星记录间隔（秒）
+#endif
+#ifndef CT_DIAG_VBAT_MIN
+#define CT_DIAG_VBAT_MIN 3.45f        // 诊断中电池低于这个电压就提前结束
+#endif
+#ifndef CT_DIAG_USB_WINDOW_MS
+#define CT_DIAG_USB_WINDOW_MS 15000   // 上电 / 复位时，P2 接着电脑就在 USB 口等这么久的导出命令
 #endif
 
 #endif // HARDWARE_CONFIG_H
