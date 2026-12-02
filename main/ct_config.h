@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "fence_logic.h"
 
 /* ================= 运行配置 + 下行（MQTT_PROTOCOL.md §5） =================
  * 服务器经 retained topic 下发：
@@ -10,6 +11,8 @@
  *   ct/v1/{id}/stim       本机刺激许可
  *   ct/v1/all/stim        全群总闸
  *   ct/v1/{id}/diag       GNSS 诊断（一次性命令，见 hardware_config.h 的 CT_GNSS_DIAG）
+ *   ct/v1/{id}/fence_ver、ct/v1/all/fence_ver   围栏版本号（每次连网都订阅，十几字节）
+ *   ct/v1/{id}/fence、ct/v1/all/fence           围栏内容（只在版本号变了时才订阅，见 §5.4）
  * 每次连网收到后整条校验，通过才应用并存 NVS（namespace "ct"，key "dl"），
  * 版本号经 status.applied 回报；拒收的原因经 status.err 回报。
  *
@@ -33,12 +36,16 @@ typedef enum {
     CT_DL_STIM,
     CT_DL_ALL_STIM,
     CT_DL_DIAG,
+    CT_DL_FENCE_VER,
+    CT_DL_ALL_FENCE_VER,
+    CT_DL_FENCE,
+    CT_DL_ALL_FENCE,
 } ct_dl_topic_t;
 
 /* 最近一次被拒收的下行（status.err）。深睡保留，断电清空 */
 typedef struct {
     bool     has;
-    char     topic[12];        /* "config" / "stim" / "all/stim" */
+    char     topic[16];        /* "config" / "stim" / "all/stim" / "all/fence_ver" ... */
     uint32_t ver;
     char     reason[64];
 } ct_dl_err_t;
@@ -64,5 +71,39 @@ const ct_dl_err_t *ct_last_err(void);
 bool     ct_diag_pending(uint32_t *ver, uint16_t *minutes);
 void     ct_diag_mark_started(uint32_t ver);
 uint32_t ct_diag_ver(void);           /* 最近一次开始执行的版本，0 = 没做过 */
+
+/* ---- 电子围栏（协议 §5.4） ----
+ * 单只（{id}）和全群（all）各存一份。生效规则：
+ *   单只 = 多边形 → 用单只的；单只 = 关闭 → 这只不参与围栏；
+ *   单只没收到过 / "use":"all" → 用全群的（全群也没有或关闭 → 无围栏）。 */
+typedef enum {
+    CT_FENCE_UNSET = 0,        /* 从没收到过 */
+    CT_FENCE_INHERIT,          /* 只用于单只："use":"all" */
+    CT_FENCE_OFF,              /* "enabled": false */
+    CT_FENCE_POLY,             /* 有效的多边形 */
+} ct_fence_mode_t;
+
+typedef struct {
+    uint32_t   magic;
+    uint32_t   ver;            /* 已生效的版本，0 = 没收到过 */
+    uint8_t    mode;           /* ct_fence_mode_t */
+    uint8_t    n_confirm;
+    uint16_t   u_m;
+    uint8_t    npts;
+    uint8_t    _pad[3];
+    fence_pt_t pts[FENCE_MAX_PTS];
+} ct_fence_t;
+
+uint32_t ct_fence_ver(void);          /* 单只已生效的版本 */
+uint32_t ct_all_fence_ver(void);      /* 全群已生效的版本 */
+
+/* 本次连网收到的 fence_ver 和已生效的不一样（且这个版本没被拒收过）→ 要去拉对应的 fence */
+void     ct_fence_fetch_needed(bool *id, bool *all);
+
+/* 当前生效的围栏。没有（或被关闭）返回 NULL。src_out = "id" / "all" */
+const ct_fence_t *ct_fence_effective(const char **src_out);
+
+/* 当前生效围栏的标识（来源 + 版本），变了就要重置判定状态。无围栏 = 0 */
+uint32_t ct_fence_key(void);
 
 #endif /* CT_CONFIG_H */

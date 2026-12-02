@@ -34,6 +34,31 @@ ESP32-S3 牛羊项圈：GNSS 定位 + LTE 上报 + 电子围栏高压块。
 | c62d140 | 六个 config 参数改成白话说明（协议表、默认值注释、开机日志），字段名不变 |
 | ec66433 | 唤醒原因分清【心跳定时器】/【冷却定时器】/【加速度计中断】（睡前把睡法记在 RTC） |
 
+**2026-12-02：电子围栏报警（固件 0.5.0-p1，编译通过 + 判定逻辑 PC 测试通过，未上板）**
+
+- 协议 v1.1：`fence` / `fence_ver` 下行（单只 + 全群），`telemetry.fence`，`reason=fence`。详见 `MQTT_PROTOCOL.md` §5.4。
+  - `fence_ver` 每次连网都订阅（十几字节）；版本变了才订阅 `fence`（最多 32 顶点，约 800 B），省流量。
+  - 被拒收的版本记在 RTC，不再反复拉。
+- 判定在项圈上做（`fence_logic.c` 纯函数，`tools/fence_hosttest.c` 在 PC 上跑）：
+  U = 30 m、连续 2 点确认、单点超 2U 直接确认、报警中连续 2 点回到界内 U 以外才解除。
+  疑似出界 / 解除确认中 → 下一轮醒来强制定位（不上报也定位），牛在动时那一觉最长 `check_s`。
+- 本版**只报警不电击**，不看 stim 许可。
+- LED 重新分工：
+  - CONN_LED（IO45）：所有指示（开机次数、按键确认、上报）+ 报警闪烁。
+  - ESP_LED（IO46）：只模拟蜂鸣器，报警时亮 1 s / 灭 2 s。
+  - 两颗都不再用 `gpio_reset_pin()`（会开内部上拉，见 5.2）。
+- 报警期间不进 deep sleep：`fence_alarm_light_sleep()` 按灯的节奏定时醒；长睡 A 时 IO17 变高就提前结束。
+  睡完深睡 10 ms 马上醒，后面流程不变（醒来日志显示【围栏报警】）。
+- **0.5.1-p1（同日）**：上板发现 EG800 一条 `AT+QMTSUB` 放 6 个 topic 直接回 ERROR，整轮下行都收不到。
+  `mqtt_subscribe_collect()` 改成按 `MQTT_SUB_MAX_PER_CMD`（4）分批订阅，每批等自己的 SUBACK，最后统一等一次 retained。
+  另外 `AT+QMTCONN` 的日志不再打出 MQTT 用户名 / 密码。
+- **0.5.2-p1（同日）**：换了围栏后，用本轮联网前刚拿到的定位（≤ 2 min）马上按新围栏重判（`ct_proto.c` 的 `rejudge_with_fix`），
+  结果带在同一轮 telemetry 里。以前这个定位被作废，要等下一次心跳才判断（最慢约 2 个心跳周期 → 现在约 1 个）。
+- **上板要验证**：
+  - EG800 一次能推多长的 `+QMTRECV`（32 顶点约 800 B）。
+  - light sleep 实测电流。
+  - 报警 / 解除的整个流程。
+
 **2026-12-01：EPE 验证（固件 0.4.3-p1，编译通过，未上板）**
 
 - 每次 GNSS 唤醒后，`$PQTMCFGMSGRATE,W,PQTMEPE,1,2` 打开模组自估误差输出（V2）。
@@ -333,11 +358,13 @@ IO13(围栏 TRIG) 这种没有外部下拉的"动作"脚，等于主动置位。
 |---|---|
 | `main.c` | 三种形态的分支入口 |
 | `tracking_policy.c` | 运动判定的纯决策函数 + RTC 状态 |
+| `fence_logic.c` | 围栏几何（点到多边形带符号距离、多边形校验）+ 判定状态机，纯函数，PC 测试 `tools/fence_hosttest.c` |
+| `fence_run.c` | 围栏运行时：判定状态（RTC + NVS key `fsm`）、telemetry `fence` 字段、报警 LED / 蜂鸣器、报警期间的 light sleep |
 | `motion_sensor.c` | LIS2DH12：睡眠布防、锁存读取、5 秒采样 |
 | `gnss_module.c` | LC760Z：NMEA 解析、Backup 进出 |
 | `mqtt_module.c` | EG800 AT 收发、注网、MQTT 发布（`mqtt_publish_ex` QoS1 + retain）、订阅收下行（`mqtt_subscribe_collect`）、周期任务 |
 | `ct_proto.c` | ct/v1 协议：status / telemetry 的 JSON（cJSON）、UTC 校时、单调时钟、seq |
-| `ct_config.c` | 运行配置 `ct_cfg()` + 下行校验应用（config / stim / all/stim，存 NVS key `dl`；diag 存 key `diag`）。**只管许可，不调用任何放电函数** |
+| `ct_config.c` | 运行配置 `ct_cfg()` + 下行校验应用（config / stim / all/stim，存 NVS key `dl`；diag 存 key `diag`；围栏存 `fid` / `fall`）。**只管许可，不调用任何放电函数** |
 | `gnss_diag.c` | GNSS 诊断（`CT_GNSS_DIAG`）：连续记录到 Flash 分区 `diaglog`、status 汇总、上电 USB 导出窗口。PC 端 `tools/diag_dump.py` |
 | `device_id.c` | 设备编号（NVS）、上电计数、上电 10 秒串口窗口 |
 | `gpio_module.c` | 引脚初始化、围栏引脚安全态、电源控制 |

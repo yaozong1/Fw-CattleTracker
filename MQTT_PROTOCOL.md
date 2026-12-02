@@ -1,6 +1,6 @@
 # Cattle Tracker — MQTT Protocol v1
 
-Status: **DRAFT v1.0** — 2026-11-20 (rev. 2: `ts_src=rtc`, failed attempts reset timers). For review by firmware (Yaozong) and backend.
+Status: **DRAFT v1.1** — 2026-12-02 (v1.1: geofence `fence` / `fence_ver` downlinks, `telemetry.fence`, `reason=fence`; firmware ≥ 0.5.0). v1.0 — 2026-11-20. For review by firmware (Yaozong) and backend.
 Firmware branch: `p1-protocol`. Topic prefix: `ct/v1/`.
 
 This document is the contract between the collar firmware and any backend
@@ -66,20 +66,27 @@ cannot change. `stim.enabled = false` always wins.
 | Topic | Dir | QoS | Retained | Sent when |
 |---|---|---|---|---|
 | `ct/v1/{id}/status` | up | 1 | **yes** | every connection, first |
-| `ct/v1/{id}/telemetry` | up | 1 | no | every report (motion / heartbeat / boot / manual) |
+| `ct/v1/{id}/telemetry` | up | 1 | no | every report (motion / heartbeat / boot / manual / fence) |
 | `ct/v1/{id}/event` | up | 1 | no | reserved — fence events, not used in v1.0 |
 | `ct/v1/{id}/config` | down | 1 | **yes** | whenever backend changes settings |
 | `ct/v1/{id}/stim` | down | 1 | **yes** | whenever the stimulus permission changes |
 | `ct/v1/all/stim` | down | 1 | **yes** | herd-wide stimulus kill switch |
-| `ct/v1/{id}/fence` | down | 1 | **yes** | reserved — format TBD (§5.4) |
+| `ct/v1/{id}/fence_ver` | down | 1 | **yes** | per-collar fence version (§5.4); changed together with `fence` |
+| `ct/v1/all/fence_ver` | down | 1 | **yes** | herd-wide fence version |
+| `ct/v1/{id}/fence` | down | 1 | **yes** | per-collar fence content (§5.4). Subscribed only when the version changed |
+| `ct/v1/all/fence` | down | 1 | **yes** | herd-wide fence content |
 | `ct/v1/{id}/diag` | down | 1 | **yes** | test phase only: one-shot GNSS diagnostic (§5.5) |
 
 ### 3.1 One connection, in order
 
 ```
 CONNECT  (clientId = id, clean session, keepalive 60 s)
-SUBSCRIBE ct/v1/{id}/config, ct/v1/{id}/stim, ct/v1/all/stim, ct/v1/{id}/diag   (QoS 1)
+SUBSCRIBE ct/v1/{id}/config, ct/v1/{id}/stim, ct/v1/all/stim, ct/v1/{id}/diag,
+          ct/v1/{id}/fence_ver, ct/v1/all/fence_ver                       (QoS 1)
   wait ≤ 3 s for retained messages; validate; apply; save to NVS
+[only if a fence_ver differs from the applied version]
+SUBSCRIBE ct/v1/{id}/fence and/or ct/v1/all/fence
+  wait ≤ 3 s; validate; apply; save to NVS (no UNSUBSCRIBE: clean session ends it)
 PUBLISH  ct/v1/{id}/status      (retained)  — includes the versions now applied
 PUBLISH  ct/v1/{id}/telemetry
 DISCONNECT
@@ -114,7 +121,7 @@ acknowledgement of what the device is now running.
 | `ts_src` | string | `gnss` (from RMC date+time this cycle) · `net` (modem network time this cycle) · `rtc` (device clock, set by an earlier `gnss`/`net` sync and kept running through deep sleep) · `none` (never synced since power-on) |
 | `boot` | int | Power-on counter (NVS). Increments on every cold boot / reset, not on deep-sleep wake |
 | `seq` | int | Message counter within this `boot`, starts at 1. Dedup key = (`id`, `boot`, `seq`) |
-| `reason` | string | `motion` · `heartbeat` · `boot` (first report after power-on) · `manual` (IO0 double-click) |
+| `reason` | string | `motion` · `heartbeat` · `boot` (first report after power-on) · `manual` (IO0 double-click) · `fence` (alarm confirmed or cleared this round, §5.4) |
 | `gps` | object \| `null` | `null` when no fix was obtained this cycle |
 | `gps.lat` / `gps.lng` | number | degrees |
 | `gps.alt` | number | metres above MSL (from GGA); omitted if unavailable |
@@ -129,6 +136,10 @@ acknowledgement of what the device is now running.
 | `act.still_min` | int | minutes since last `motion` classification |
 | `net.rssi` | int | dBm, from `AT+CSQ`; omitted if unknown |
 | `stim` | bool | effective stimulus permission on the device (§5.2) |
+| `fence` | object, optional | fw ≥ 0.5.0, present only when a fence is in effect: `{ "st": "alarm", "d_m": -42.3, "src": "all", "ver": 3 }` |
+| `fence.st` | string | `safe` (inside by > U) · `near` (inside by ≤ U) · `suspect` (outside by ≤ U, or by > U but not yet confirmed) · `alarm` (confirmed outside) · `none` (not evaluated since the fence changed) |
+| `fence.d_m` | number | distance of this round's fix to the boundary in metres, **positive inside**. Omitted when there was no accepted fix this round |
+| `fence.src` / `fence.ver` | string / int | whether the effective fence is the per-collar (`id`) or herd-wide (`all`) one, and its version |
 
 ### 4.2 `status` (retained)
 
@@ -138,7 +149,7 @@ acknowledgement of what the device is now running.
   "id": "CT-001", "imei": "865058080796511", "iccid": "8986…",
   "fw": "0.3.0", "hw": "Cattle_T-A",
   "boot": 7, "reset": "deepsleep",
-  "applied": { "cfg_ver": 3, "stim_ver": 2, "all_stim_ver": 1, "fence_ver": 0, "diag_ver": 0 },
+  "applied": { "cfg_ver": 3, "stim_ver": 2, "all_stim_ver": 1, "fence_ver": 0, "all_fence_ver": 2, "diag_ver": 0 },
   "cfg": { "heartbeat_min": 10, "motion_min_s": 300, "check_s": 60,
            "fix_timeout_s": 90, "hb_fix_timeout_s": 30, "motion_th_mg": 20 },
   "err": null
@@ -150,7 +161,7 @@ acknowledgement of what the device is now running.
 | `reset` | ESP32 reset reason of this boot: `poweron` · `deepsleep` · `sw` · `panic` · `wdt` · `brownout` · `other` |
 | `applied.*_ver` | version of each downlink currently in effect; `0` = never received (using firmware defaults) |
 | `cfg` | the **effective** configuration (after defaults and validation) |
-| `err` | `null`, or `{ "topic": "config", "ver": 4, "reason": "heartbeat_min must be an integer 5-1440" }` for the last rejected downlink. `topic` is `config` · `stim` · `all/stim` · `diag`. Cleared when a later message on the same topic is applied |
+| `err` | `null`, or `{ "topic": "config", "ver": 4, "reason": "heartbeat_min must be an integer 5-1440" }` for the last rejected downlink. `topic` is `config` · `stim` · `all/stim` · `diag` · `fence` · `all/fence` · `fence_ver` · `all/fence_ver`. Cleared when a later message on the same topic is applied |
 | `diag` | only on firmware built with the GNSS diagnostic (§5.5), and only once a diagnostic has been run: `running` while it runs, then the summary of the last one (kept in flash). Absent otherwise |
 
 Because it is retained, `status` always holds the device's latest known
@@ -223,8 +234,9 @@ report. Backend effect: a collar in a dead zone goes "offline" after
   backend should publish `{ "ver": 1, "enabled": true }` once at setup).
 - `enabled: true` means the firmware fence logic **may** warn and stimulate.
   It never causes a stimulus by itself.
-- v1.0 firmware has no fence logic yet: the value is stored and reported
-  (`telemetry.stim`, `status.applied`) but has no effect.
+- Firmware 0.5.0 fences only alarm (LED / buzzer), never stimulate: the value is
+  stored and reported (`telemetry.stim`, `status.applied`) but has no effect.
+  Fence alarms are **not** gated by this permission, only by `fence.enabled`.
 
 ### 5.3 What the backend shows
 
@@ -234,6 +246,82 @@ report. Backend effect: a collar in a dead zone goes "offline" after
 | Pending | published version ≠ `status.applied.<x>_ver`, device not yet reconnected |
 | Rejected | `status.err.ver` == version last published |
 | Offline | no `telemetry` for `1.5 × heartbeat_min` |
+
+### 5.4 `fence` / `fence_ver` — geofence (v1.1, firmware ≥ 0.5.0)
+
+**The collar decides.** The backend only publishes fences and on/off; no message
+can directly command the device to alarm or stimulate (§1.2).
+
+#### Why a version topic and a content topic
+
+The broker re-sends retained messages on **every** subscribe. A 32-vertex fence
+is ~800 bytes and a moving collar connects hundreds of times a day, which would
+cost ~0.5 MB/day. Therefore:
+
+- `fence_ver` is tiny (`{"ver":3}`) and subscribed on every connection;
+- `fence` is subscribed only when `fence_ver.ver` **differs** from the version the device has applied;
+- a version that was rejected is not fetched again until a new version appears.
+
+**Backend publish order**: `fence` first, then `fence_ver`, same `ver`, both retained, QoS 1.
+**Never clear** these retained topics; to disable a fence publish `{"enabled": false}`.
+The device ignores an empty payload on these topics.
+
+#### Content
+
+```json
+{ "ver": 3, "enabled": true,
+  "poly": [[22.69983, 114.20135], [22.70012, 114.20201], [22.69950, 114.20230]],
+  "u_m": 30, "n_confirm": 2 }
+```
+
+| Field | Default | Range | Meaning |
+|---|---|---|---|
+| `enabled` | — | bool, required (unless `use`) | `false` = fence off |
+| `poly` | — | 3–32 `[lat, lng]` | WGS-84 degrees, first point not repeated. Required when `enabled: true` |
+| `u_m` | 30 | 10–200 | **position-error buffer U** (metres) |
+| `n_confirm` | 2 | 1–5 | consecutive fixes needed to confirm an exit; the same number clears an alarm |
+| `use` | — | `"all"` only, `ct/v1/{id}/fence` only | follow the herd-wide fence (undo a per-collar setting) |
+
+Polygon checks (any failure rejects the whole message, reason in `status.err`):
+3–32 vertices, coordinates in range, every vertex within 20 km of the first,
+no repeated neighbours (≥ 0.5 m), area ≥ 100 m², **not self-intersecting**. Concave is fine.
+
+#### Per-collar vs herd-wide
+
+- Per-collar polygon → used. Per-collar `enabled: false` → this collar has **no** fence (does not fall back to herd-wide).
+- Per-collar never received, or `use: "all"` → herd-wide is used. Herd-wide missing or off → no fence.
+- When the effective fence changes (source or version) the decision state is reset; an active alarm clears.
+  If the device took an accepted fix just before this connection (≤ 2 min old), it **re-evaluates that
+  fix against the new fence immediately** and the result goes into the same round's telemetry
+  (`reason = "fence"` if it enters an alarm) — no need to wait for the next fix.
+
+#### Decision (firmware)
+
+d = distance from the fix to the polygon boundary, positive inside. Only accepted fixes count
+(not `fix_fail`, not a re-used old position).
+
+| Range | State | Action |
+|---|---|---|
+| d > U | `safe` | — |
+| 0 < d ≤ U | `near` | recorded only |
+| −U ≤ d ≤ 0 | `suspect` | nothing |
+| d < −U | `suspect`, count +1 | `n_confirm` in a row → `alarm` |
+| d < −2U | `alarm` | single fix confirms (fast path; factor 2 is hard-coded) |
+| in alarm, d > U | `alarm`, count +1 | `n_confirm` in a row → cleared, back to `safe` |
+
+- While `suspect`, or while an alarm is being cleared, the next wake **forces a fix** even
+  when no report is due; while the animal is moving that sleep is capped at `check_s`.
+  No extra wakes while it is still.
+- The round that enters or clears an alarm **reports immediately** with `reason = "fence"`.
+  Other decisions are only carried in normal reports (`telemetry.fence`).
+- The alarm state is kept in NVS and survives a reset.
+
+#### Alarm output (firmware 0.5.0)
+
+- No stimulus; `stim` permission is not consulted.
+- CONN_LED (IO45) blinks; ESP_LED (IO46) is on 1 s / off 2 s, standing in for a future active buzzer.
+- While alarming the device uses light sleep instead of deep sleep (~0.3 mA + LED current);
+  it returns to deep sleep when the alarm clears.
 
 ### 5.5 `diag` — GNSS diagnostic (test phase only)
 
@@ -284,14 +372,6 @@ A one-shot command, not a setting. `minutes`: 1 – 60.
 | `sats_avg`, `sats_view` | mean satellites used (GGA); most satellites tracked at once per constellation |
 | `snap_epe_m`, `epe_60s_m`, `epe_300s_m`, `epe_ref_m`, `n_epe` | fw ≥ 0.4.3: the module's estimated horizontal error (`$PQTMEPE`) at the same moments as `snap_err_m` / `err_60s_m` / `err_300s_m`, its median inside the reference window, and how many epochs carried an EPE. Compare against the real errors to see whether EPE can be trusted |
 
-### 5.4 `fence` — reserved
-
-Format depends on how fence decisions are made (GNSS-native geofence vs
-firmware point-in-polygon); bench measurements are in progress.
-Expected: list of polygons, WGS-84, with a firmware vertex limit.
-**Backends should store fences server-side now** but not publish to this
-topic until v1.1 defines it.
-
 ---
 
 ## 6. Firmware defaults and timing (development)
@@ -315,7 +395,7 @@ Production values will be pushed via `config`, no reflash needed.
 | Transport | TCP 1883 | **TLS 8883** (EG800 `AT+QSSLCFG`, CA cert stored on modem) |
 | Credentials | shared test account | **per-collar** username/password (or client cert), stored in device NVS |
 | Client ID | `{id}` | `{id}` |
-| ACL (recommended) | — | device `{id}` may publish only `ct/v1/{id}/status|telemetry|event`, subscribe only `ct/v1/{id}/config|stim|fence` and `ct/v1/all/stim` |
+| ACL (recommended) | — | device `{id}` may publish only `ct/v1/{id}/status|telemetry|event`, subscribe only `ct/v1/{id}/config|stim|diag|fence|fence_ver` and `ct/v1/all/stim|fence|fence_ver` |
 
 ---
 
@@ -328,7 +408,7 @@ Production values will be pushed via `config`, no reflash needed.
 
 ## 9. Open questions (for backend team)
 
-1. **Downlink size limit** — EG800 receive buffer limits the retained message size. Firmware will measure and fix a maximum (expected ≥ 1 KB); fence geometry must fit.
+1. **Downlink size limit** — the firmware downlink buffer is 4 KB and fences are capped at 32 vertices (~800 bytes); the longest message EG800 will push in one URC still has to be measured.
 2. **Per-collar credentials format** — username/password or X.509 client certificates? How are they generated and handed to the factory for writing into NVS?
 3. **`all/stim` scope** — one herd-wide switch, or per farm / per group (`ct/v1/group/{gid}/stim`)?
 4. **Time** — is device `ts` trusted for history, or does the backend also stamp receive time? (Recommend: store both.)

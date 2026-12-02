@@ -19,14 +19,23 @@ static bool s_fence_12v_on   = false;
 
 void gpio_init(void)
 {
-    /* ---- 指示灯 ---- */
-    gpio_reset_pin(LED_ESP_PIN);
-    gpio_set_direction(LED_ESP_PIN, GPIO_MODE_OUTPUT);
-    gpio_set_level(LED_ESP_PIN, 0);
-
-    gpio_reset_pin(LED_CONN_PIN);
-    gpio_set_direction(LED_CONN_PIN, GPIO_MODE_OUTPUT);
-    gpio_set_level(LED_CONN_PIN, 0);
+    /* ---- 指示灯 ----
+     * CONN_LED（IO45）：所有指示 + 围栏报警闪烁。ESP_LED（IO46）：只模拟蜂鸣器驱动。
+     * 先写低再切输出、关掉内部上下拉。不用 gpio_reset_pin()：它会打开内部上拉
+     * （CLAUDE.md 5.2），IO46 以后接蜂鸣器驱动就会在每次唤醒时响一下。 */
+    const int leds[2] = { LED_ESP_PIN, LED_CONN_PIN };
+    for (int i = 0; i < 2; ++i) {
+        gpio_set_level(leds[i], 0);
+        gpio_config_t lc = {
+            .pin_bit_mask = 1ULL << leds[i],
+            .mode = GPIO_MODE_OUTPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        gpio_config(&lc);
+        gpio_set_level(leds[i], 0);
+    }
 
     /* ---- 按键 ---- */
     gpio_set_direction(BUTTON_PIN, GPIO_MODE_INPUT);

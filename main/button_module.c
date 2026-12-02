@@ -57,10 +57,10 @@ void button_trigger_fence_rails_on(void)
 /* 双击的动作分发。两种模式互补，不会同时发生：
  *   SELFTEST=1 → 打开围栏供电轨 + Trig 方波（可控硅测试）
  *   SELFTEST=0 → 手动向 MQTT 发一条 payload，完全不碰可控硅
- * 两种模式都先闪一下 ESP_LED 表示手势已识别。 */
+ * 两种模式都先闪一下 CONN_LED 表示手势已识别（ESP_LED 留给蜂鸣器）。 */
 static void button_on_double_click(void)
 {
-    led_blink(LED_ESP_PIN, BUTTON_ACK_BLINK_TIMES, BUTTON_ACK_BLINK_ON_MS, BUTTON_ACK_BLINK_OFF_MS);
+    led_blink(LED_CONN_PIN, BUTTON_ACK_BLINK_TIMES, BUTTON_ACK_BLINK_ON_MS, BUTTON_ACK_BLINK_OFF_MS);
 
 #if BUTTON_DBLCLICK_FENCE_TEST
     ESP_LOGI(TAG, "Double-click -> fence / SCR test");
@@ -110,14 +110,14 @@ static void button_task(void *pv)
              * 把模组开起来之后 ESP32 就彻底不碰它了，交给 USB 侧调试。
              * 只能靠复位退出。 */
             ESP_LOGW(TAG, "Long press -> 进入模组调试保持模式");
-            led_blink(LED_ESP_PIN, 3, 150, 150);
+            led_blink(LED_CONN_PIN, 3, 150, 150);
             gnss_task_stop_request();     // GNSS 也停掉，ESP32 彻底安静
             mqtt_modem_debug_hold();
 #elif BUTTON_LONGPRESS_OFF
             // 长按：回到安全状态
             fence_rails_enable(false);
             ESP_LOGI(TAG, "Long press: fence rails back to SAFE (both LOW)");
-            led_blink(LED_ESP_PIN, 1, 600, 200);
+            led_blink(LED_CONN_PIN, 1, 600, 200);
 #else
             ESP_LOGI(TAG, "Long press ignored");
 #endif

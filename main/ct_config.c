@@ -17,6 +17,9 @@ static const char *TAG = "CTCFG";
 #define NVS_KEY_DL  "dl"
 #define NVS_KEY_DIAG "diag"         /* 诊断单独存：不改 dl_state_t，已生效的配置不受影响 */
 #define DL_MAGIC    0x43544431u     /* "CTD1"：结构体改了就换 magic，旧数据作废回默认 */
+#define NVS_KEY_FID  "fid"          /* 单只围栏 */
+#define NVS_KEY_FALL "fall"         /* 全群围栏 */
+#define FENCE_MAGIC  0x43544631u    /* "CTF1" */
 
 /* ---------------- 默认值与范围（必须和协议 §5.1、FleetManager collar-types.ts 一致） ---------------- */
 
@@ -71,6 +74,11 @@ static bool       s_loaded = false;
 RTC_DATA_ATTR static ct_dl_err_t s_err;   /* 深睡保留，断电清空 */
 
 static uint32_t s_diag_ver;               /* NVS：最近一次开始执行的诊断版本 */
+
+/* 围栏：[0] = 单只，[1] = 全群 */
+static ct_fence_t s_fence[2];
+static uint32_t   s_fv_ann[2];            /* 本次连网 fence_ver 宣告的版本（RAM，只在本轮有效） */
+RTC_DATA_ATTR static uint32_t s_fence_rej[2];   /* 被拒收过的版本：宣告的还是它就不再拉（省流量） */
 static uint32_t s_diag_req_ver;           /* 本次连网收到、还没执行的诊断（RAM，只在本轮有效） */
 static uint16_t s_diag_req_min;
 
@@ -94,9 +102,47 @@ static void state_save(void)
     nvs_close(h);
 }
 
+static void fence_save(int k)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_open 失败，围栏只在本次上电内有效");
+        return;
+    }
+    if (nvs_set_blob(h, k ? NVS_KEY_FALL : NVS_KEY_FID, &s_fence[k], sizeof(s_fence[k])) != ESP_OK ||
+        nvs_commit(h) != ESP_OK) {
+        ESP_LOGE(TAG, "NVS 写入失败（围栏）");
+    }
+    nvs_close(h);
+}
+
+static void fence_load(nvs_handle_t h, int k)
+{
+    ct_fence_t tmp;
+    size_t sz = sizeof(tmp);
+    memset(&s_fence[k], 0, sizeof(s_fence[k]));
+    s_fence[k].magic = FENCE_MAGIC;
+    if (nvs_get_blob(h, k ? NVS_KEY_FALL : NVS_KEY_FID, &tmp, &sz) == ESP_OK &&
+        sz == sizeof(tmp) && tmp.magic == FENCE_MAGIC) {
+        s_fence[k] = tmp;
+    }
+}
+
+static const char *fence_mode_str(uint8_t m)
+{
+    switch (m) {
+        case CT_FENCE_INHERIT: return "跟随全群";
+        case CT_FENCE_OFF:     return "关闭";
+        case CT_FENCE_POLY:    return "多边形";
+        default:               return "未收到";
+    }
+}
+
 void ct_cfg_load(void)
 {
     state_defaults();
+    memset(s_fence, 0, sizeof(s_fence));
+    s_fence[0].magic = s_fence[1].magic = FENCE_MAGIC;
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
         dl_state_t tmp;
@@ -106,6 +152,8 @@ void ct_cfg_load(void)
         }
         uint32_t dv = 0;
         if (nvs_get_u32(h, NVS_KEY_DIAG, &dv) == ESP_OK) s_diag_ver = dv;
+        fence_load(h, 0);
+        fence_load(h, 1);
         nvs_close(h);
     }
     s_loaded = true;
@@ -114,6 +162,9 @@ void ct_cfg_load(void)
              (unsigned long)s_st.stim_ver, s_st.stim_en ? "ON" : "off",
              s_st.astim_set ? (s_st.astim_en ? "allowed" : "BLOCKED") : "未收到（不拦截）");
     if (s_diag_ver) ESP_LOGI(TAG, "GNSS 诊断：已执行过 v%lu", (unsigned long)s_diag_ver);
+    ESP_LOGI(TAG, "围栏：单只 v%lu %s（%u 点）｜全群 v%lu %s（%u 点）",
+             (unsigned long)s_fence[0].ver, fence_mode_str(s_fence[0].mode), s_fence[0].npts,
+             (unsigned long)s_fence[1].ver, fence_mode_str(s_fence[1].mode), s_fence[1].npts);
 }
 
 const ct_cfg_t *ct_cfg(void)
@@ -136,6 +187,44 @@ bool     ct_stim_effective(void)
 const ct_dl_err_t *ct_last_err(void) { return s_err.has ? &s_err : NULL; }
 
 uint32_t ct_diag_ver(void) { ct_cfg(); return s_diag_ver; }
+
+uint32_t ct_fence_ver(void)     { ct_cfg(); return s_fence[0].ver; }
+uint32_t ct_all_fence_ver(void) { ct_cfg(); return s_fence[1].ver; }
+
+void ct_fence_fetch_needed(bool *id, bool *all)
+{
+    for (int k = 0; k < 2; ++k) {
+        bool need = s_fv_ann[k] != 0 && s_fv_ann[k] != s_fence[k].ver && s_fv_ann[k] != s_fence_rej[k];
+        if (k == 0 && id)  *id  = need;
+        if (k == 1 && all) *all = need;
+    }
+}
+
+const ct_fence_t *ct_fence_effective(const char **src_out)
+{
+    ct_cfg();
+    const ct_fence_t *f = NULL;
+    const char *src = "none";
+    if (s_fence[0].mode == CT_FENCE_POLY) {
+        f = &s_fence[0]; src = "id";
+    } else if (s_fence[0].mode == CT_FENCE_OFF) {
+        src = "id";                         /* 单只关闭：不跟随全群 */
+    } else if (s_fence[1].mode == CT_FENCE_POLY) {
+        f = &s_fence[1]; src = "all";
+    } else if (s_fence[1].mode == CT_FENCE_OFF) {
+        src = "all";
+    }
+    if (src_out) *src_out = src;
+    return f;
+}
+
+uint32_t ct_fence_key(void)
+{
+    const char *src;
+    const ct_fence_t *f = ct_fence_effective(&src);
+    if (!f) return 0;
+    return (f->ver << 1) | (f == &s_fence[0] ? 1u : 0u);
+}
 
 bool ct_diag_pending(uint32_t *ver, uint16_t *minutes)
 {
@@ -168,6 +257,10 @@ static const char *topic_name(ct_dl_topic_t t)
         case CT_DL_CONFIG:   return "config";
         case CT_DL_STIM:     return "stim";
         case CT_DL_DIAG:     return "diag";
+        case CT_DL_FENCE_VER:     return "fence_ver";
+        case CT_DL_ALL_FENCE_VER: return "all/fence_ver";
+        case CT_DL_FENCE:         return "fence";
+        case CT_DL_ALL_FENCE:     return "all/fence";
         default:             return "all/stim";
     }
 }
@@ -268,12 +361,125 @@ static void apply_diag(cJSON *o, uint32_t ver)
 #endif
 }
 
+/* fence_ver：{"ver": n}。只记下宣告的版本，要不要拉内容由 ct_fence_fetch_needed() 判断 */
+static void apply_fence_ver(ct_dl_topic_t t, uint32_t ver)
+{
+    int k = (t == CT_DL_FENCE_VER) ? 0 : 1;
+    s_fv_ann[k] = ver;
+    if (ver == s_fence[k].ver) {
+        ESP_LOGI(TAG, "%s v%lu 已在使用", topic_name(t), (unsigned long)ver);
+    } else if (ver == s_fence_rej[k]) {
+        ESP_LOGW(TAG, "%s v%lu 之前被拒收过，不再拉取（等后台发新版本）", topic_name(t), (unsigned long)ver);
+    } else {
+        ESP_LOGW(TAG, "%s：v%lu → v%lu，本次连网去拉围栏内容", topic_name(t),
+                 (unsigned long)s_fence[k].ver, (unsigned long)ver);
+    }
+}
+
+static bool get_num(const cJSON *v, double *out)
+{
+    if (!cJSON_IsNumber(v)) return false;
+    *out = v->valuedouble;
+    return isfinite(*out);
+}
+
+/* fence / all/fence：
+ *   {"ver":n,"enabled":true,"poly":[[lat,lng],...],"u_m":30,"n_confirm":2}
+ *   {"ver":n,"enabled":false}
+ *   {"ver":n,"use":"all"}            只有单只可以用：跟随全群 */
+static void apply_fence(ct_dl_topic_t t, cJSON *o, uint32_t ver)
+{
+    int k = (t == CT_DL_FENCE) ? 0 : 1;
+    ct_fence_t n;
+    memset(&n, 0, sizeof(n));
+    n.magic = FENCE_MAGIC;
+    n.ver = ver;
+
+    const cJSON *use = cJSON_GetObjectItemCaseSensitive(o, "use");
+    const cJSON *en  = cJSON_GetObjectItemCaseSensitive(o, "enabled");
+    char why[64];
+
+    if (use) {
+        if (k != 0 || !cJSON_IsString(use) || strcmp(use->valuestring, "all") != 0) {
+            s_fence_rej[k] = ver;
+            reject(t, ver, k ? "use is only allowed on {id}/fence" : "use must be \"all\"");
+            return;
+        }
+        n.mode = CT_FENCE_INHERIT;
+    } else if (!cJSON_IsBool(en)) {
+        s_fence_rej[k] = ver;
+        reject(t, ver, "enabled must be true/false");
+        return;
+    } else if (!cJSON_IsTrue(en)) {
+        n.mode = CT_FENCE_OFF;
+    } else {
+        uint32_t u = CT_FENCE_U_DEF, nc = CT_FENCE_N_DEF;
+        bool present = false;
+        if (!get_uint(o, "u_m", CT_FENCE_U_MIN, CT_FENCE_U_MAX, &u, &present)) {
+            snprintf(why, sizeof(why), "u_m must be an integer %d-%d", CT_FENCE_U_MIN, CT_FENCE_U_MAX);
+            s_fence_rej[k] = ver;
+            reject(t, ver, why);
+            return;
+        }
+        if (!get_uint(o, "n_confirm", CT_FENCE_N_MIN, CT_FENCE_N_MAX, &nc, &present)) {
+            snprintf(why, sizeof(why), "n_confirm must be an integer %d-%d", CT_FENCE_N_MIN, CT_FENCE_N_MAX);
+            s_fence_rej[k] = ver;
+            reject(t, ver, why);
+            return;
+        }
+        const cJSON *poly = cJSON_GetObjectItemCaseSensitive(o, "poly");
+        int np = cJSON_IsArray(poly) ? cJSON_GetArraySize(poly) : -1;
+        if (np < 3 || np > FENCE_MAX_PTS) {
+            snprintf(why, sizeof(why), "poly must be an array of 3-%d [lat,lng]", FENCE_MAX_PTS);
+            s_fence_rej[k] = ver;
+            reject(t, ver, why);
+            return;
+        }
+        for (int i = 0; i < np; ++i) {
+            const cJSON *pt = cJSON_GetArrayItem(poly, i);
+            double la, ln;
+            if (!cJSON_IsArray(pt) || cJSON_GetArraySize(pt) != 2 ||
+                !get_num(cJSON_GetArrayItem(pt, 0), &la) || !get_num(cJSON_GetArrayItem(pt, 1), &ln) ||
+                la < -90 || la > 90 || ln < -180 || ln > 180) {
+                snprintf(why, sizeof(why), "poly[%d] must be [lat,lng]", i);
+                s_fence_rej[k] = ver;
+                reject(t, ver, why);
+                return;
+            }
+            n.pts[i].lat_e7 = (int32_t)llround(la * 1e7);
+            n.pts[i].lng_e7 = (int32_t)llround(ln * 1e7);
+        }
+        const char *bad = fence_poly_check(n.pts, np);
+        if (bad) {
+            s_fence_rej[k] = ver;
+            reject(t, ver, bad);
+            return;
+        }
+        n.mode = CT_FENCE_POLY;
+        n.npts = (uint8_t)np;
+        n.u_m = (uint16_t)u;
+        n.n_confirm = (uint8_t)nc;
+    }
+
+    s_fence[k] = n;
+    fence_save(k);
+    clear_err_if(t);
+    ESP_LOGW(TAG, "已应用 %s v%lu：%s（下一轮生效）", topic_name(t), (unsigned long)ver, fence_mode_str(n.mode));
+    if (n.mode == CT_FENCE_POLY) {
+        ESP_LOGW(TAG, "  %u 个顶点，U = %u m，连续 %u 点确认", n.npts, n.u_m, n.n_confirm);
+    }
+}
+
 static uint32_t applied_ver(ct_dl_topic_t t)
 {
     switch (t) {
         case CT_DL_CONFIG: return s_st.cfg.ver;
         case CT_DL_STIM:   return s_st.stim_ver;
         case CT_DL_DIAG:   return s_diag_ver;
+        case CT_DL_FENCE:     return s_fence[0].ver;
+        case CT_DL_ALL_FENCE: return s_fence[1].ver;
+        case CT_DL_FENCE_VER:
+        case CT_DL_ALL_FENCE_VER: return 0;    /* 每次都要记下宣告的版本 */
         default:           return s_st.astim_set ? s_st.astim_ver : 0;
     }
 }
@@ -282,8 +488,9 @@ void ct_downlink_apply(ct_dl_topic_t t, const char *payload, int len)
 {
     ct_cfg();
 
-    /* diag 是一次性命令：retained 被清空什么都不用做 */
-    if (t == CT_DL_DIAG && len <= 0) return;
+    /* diag 是一次性命令：retained 被清空什么都不用做。
+     * 围栏也不接受「清空」：后台要关围栏发 {"enabled":false}，不清 retained（协议 §5.4） */
+    if ((t == CT_DL_DIAG || t >= CT_DL_FENCE_VER) && len <= 0) return;
 
     /* retained 被清空：恢复默认（协议 §5 第 4 条） */
     if (len <= 0) {
@@ -327,6 +534,8 @@ void ct_downlink_apply(ct_dl_topic_t t, const char *payload, int len)
 
     if (t == CT_DL_CONFIG)    apply_config(o, ver);
     else if (t == CT_DL_DIAG) apply_diag(o, ver);
+    else if (t == CT_DL_FENCE_VER || t == CT_DL_ALL_FENCE_VER) apply_fence_ver(t, ver);
+    else if (t == CT_DL_FENCE || t == CT_DL_ALL_FENCE)         apply_fence(t, o, ver);
     else                      apply_switch(t, o, ver);
     cJSON_Delete(o);
 }

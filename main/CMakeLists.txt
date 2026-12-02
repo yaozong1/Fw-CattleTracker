@@ -16,6 +16,8 @@ idf_component_register(
               "ct_config.c"
               "ct_proto.c"
               "gnss_diag.c"
+              "fence_logic.c"
+              "fence_run.c"
        INCLUDE_DIRS ""
 )
 

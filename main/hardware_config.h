@@ -812,7 +812,7 @@
  * 业务代码通过 ct_cfg() 取值，不直接用这些宏。
  * ========================================================================== */
 #ifndef CT_FW_VERSION
-#define CT_FW_VERSION "0.4.3-p1"
+#define CT_FW_VERSION "0.5.2-p1"
 #endif
 
 /* ---- 深睡唤醒方式 ----
@@ -866,6 +866,49 @@
 
 #ifndef CT_DOWNLINK_WAIT_MS
 #define CT_DOWNLINK_WAIT_MS 3000
+#endif
+
+/* EG800 一条 AT+QMTSUB 里最多放几个 topic。2026-12-02 实测 6 个回 ERROR，4 个一直正常。
+ * mqtt_subscribe_collect() 按这个数分批订阅 */
+#ifndef MQTT_SUB_MAX_PER_CMD
+#define MQTT_SUB_MAX_PER_CMD 4
+#endif
+
+/* ==================== 电子围栏报警（2026-12-02，协议 v1.1 §5.4） ====================
+ * 围栏由项圈自己判断（fence_logic.c / fence_run.c），后台只下发围栏和看状态。
+ * 本版只报警，不电击：判定结果不会碰任何围栏高压引脚，也不看 stim 许可。
+ *
+ * 报警输出：
+ *   CONN_LED（IO45）：报警时闪烁（亮 CT_ALARM_CONN_ON_MS / 每 CT_ALARM_CONN_PERIOD_MS）。
+ *                     平时的指示（开机、按键、上报）也都在这颗灯上。
+ *   ESP_LED（IO46）  ：只用来模拟蜂鸣器驱动，报警时间歇亮（CT_ALARM_BUZ_ON_MS 亮 /
+ *                     CT_ALARM_BUZ_OFF_MS 灭），其他时候一律不亮。
+ *                     IO46 是 strapping 脚但只在 IO0=低（下载模式）时要求为低，上电不受影响；
+ *                     IO45 决定 VDD_SPI 电压，复位时不能被拉高，所以不接蜂鸣器。
+ * 报警期间不进 deep sleep，改 light sleep（RAM 和 GPIO 电平都保持），每次灯要变化时定时器叫醒一下。
+ * 加速度计中断（IO17）在 light sleep 里每次醒来顺便看一眼，变高就结束这一觉走正常唤醒流程。 */
+#ifndef CT_FENCE_U_DEF
+#define CT_FENCE_U_DEF 30             // 定位误差缓冲 U（米）。下发 u_m 可改
+#endif
+#define CT_FENCE_U_MIN 10
+#define CT_FENCE_U_MAX 200
+#ifndef CT_FENCE_N_DEF
+#define CT_FENCE_N_DEF 2              // 连续几个点确认出界 / 解除
+#endif
+#define CT_FENCE_N_MIN 1
+#define CT_FENCE_N_MAX 5
+
+#ifndef CT_ALARM_CONN_PERIOD_MS
+#define CT_ALARM_CONN_PERIOD_MS 1000
+#endif
+#ifndef CT_ALARM_CONN_ON_MS
+#define CT_ALARM_CONN_ON_MS 100
+#endif
+#ifndef CT_ALARM_BUZ_ON_MS
+#define CT_ALARM_BUZ_ON_MS 1000       // 蜂鸣器（ESP_LED 模拟）响 1 s
+#endif
+#ifndef CT_ALARM_BUZ_OFF_MS
+#define CT_ALARM_BUZ_OFF_MS 2000      // 停 2 s
 #endif
 
 /* 上电 / 复位时开放的串口窗口（写设备编号用），深睡唤醒不开。0 = 关掉 */

@@ -17,6 +17,7 @@ typedef enum {
     CT_REASON_MOTION,
     CT_REASON_HEARTBEAT,
     CT_REASON_MANUAL,
+    CT_REASON_FENCE,          /* 本轮确认出界 / 解除报警（协议 v1.1） */
 } ct_reason_t;
 
 typedef struct {
@@ -29,6 +30,7 @@ typedef struct {
     int         act_mg;       /* -1 = 本轮没采样 */
     int         still_min;    /* -1 = 开机以来还没判定过 motion，不带这个字段 */
     float       vbat;         /* 伏，模组上电前的空载读数 */
+    uint32_t    fix_mono_s;   /* fix_ok 时：拿到这个定位的时刻（ct_mono_s）。换围栏时用它重判，太旧就不用 */
 } ct_report_t;
 
 /* ---- 时间 ----

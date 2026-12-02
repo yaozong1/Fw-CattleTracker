@@ -21,6 +21,7 @@
 #include "device_id.h"
 #include "ct_config.h"
 #include "gnss_diag.h"
+#include "fence_run.h"
 
 static const char *TAG = "CT";
 
@@ -197,6 +198,7 @@ const char *ct_reason_str(ct_reason_t r)
         case CT_REASON_MOTION:    return "motion";
         case CT_REASON_HEARTBEAT: return "heartbeat";
         case CT_REASON_MANUAL:    return "manual";
+        case CT_REASON_FENCE:     return "fence";
         default:                  return "none";
     }
 }
@@ -238,7 +240,8 @@ static char *build_status(const char *iccid)
     cJSON_AddNumberToObject(a, "cfg_ver", c->ver);
     cJSON_AddNumberToObject(a, "stim_ver", ct_stim_ver());
     cJSON_AddNumberToObject(a, "all_stim_ver", ct_all_stim_ver());
-    cJSON_AddNumberToObject(a, "fence_ver", 0);        /* 围栏下行在协议 v1.1 定义 */
+    cJSON_AddNumberToObject(a, "fence_ver", ct_fence_ver());
+    cJSON_AddNumberToObject(a, "all_fence_ver", ct_all_fence_ver());
     cJSON_AddNumberToObject(a, "diag_ver", ct_diag_ver());
 
     cJSON *g = cJSON_AddObjectToObject(o, "cfg");
@@ -316,8 +319,10 @@ static char *build_telemetry(const ct_report_t *r, int rssi_dbm, uint32_t seq)
         cJSON_AddNumberToObject(n, "rssi", rssi_dbm);
     }
 
-    /* 实际生效的许可 = 本机开关 AND 全群总闸。v1.0 没有围栏逻辑，许可不会引发任何动作 */
+    /* 实际生效的许可 = 本机开关 AND 全群总闸。本版围栏只报警，许可不会引发任何动作 */
     cJSON_AddBoolToObject(o, "stim", ct_stim_effective());
+
+    fence_run_add_json(o);    /* "fence": {st, d_m, src, ver}；没有生效的围栏就没有 */
 
     char *s = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
@@ -331,9 +336,11 @@ static void topic_of(char *out, size_t sz, const char *leaf)
     snprintf(out, sz, "%s/%s/%s", CT_TOPIC_ROOT, devid_get(), leaf);
 }
 
-#define CT_TOPIC_ALL_STIM CT_TOPIC_ROOT "/all/stim"
+#define CT_TOPIC_ALL_STIM      CT_TOPIC_ROOT "/all/stim"
+#define CT_TOPIC_ALL_FENCE_VER CT_TOPIC_ROOT "/all/fence_ver"
+#define CT_TOPIC_ALL_FENCE     CT_TOPIC_ROOT "/all/fence"
 
-static char s_t_cfg[64], s_t_stim[64], s_t_diag[64];
+static char s_t_cfg[64], s_t_stim[64], s_t_diag[64], s_t_fver[64], s_t_fence[64];
 
 /* +QMTRECV 回调：按 topic 分发到 ct_config */
 static void on_downlink(const char *topic, const char *payload, int len)
@@ -342,12 +349,38 @@ static void on_downlink(const char *topic, const char *payload, int len)
     else if (strcmp(topic, s_t_stim) == 0)           ct_downlink_apply(CT_DL_STIM, payload, len);
     else if (strcmp(topic, CT_TOPIC_ALL_STIM) == 0)  ct_downlink_apply(CT_DL_ALL_STIM, payload, len);
     else if (strcmp(topic, s_t_diag) == 0)           ct_downlink_apply(CT_DL_DIAG, payload, len);
+    else if (strcmp(topic, s_t_fver) == 0)           ct_downlink_apply(CT_DL_FENCE_VER, payload, len);
+    else if (strcmp(topic, CT_TOPIC_ALL_FENCE_VER) == 0) ct_downlink_apply(CT_DL_ALL_FENCE_VER, payload, len);
+    else if (strcmp(topic, s_t_fence) == 0)          ct_downlink_apply(CT_DL_FENCE, payload, len);
+    else if (strcmp(topic, CT_TOPIC_ALL_FENCE) == 0) ct_downlink_apply(CT_DL_ALL_FENCE, payload, len);
     else ESP_LOGW(TAG, "不认识的下行 topic：%s", topic);
 }
 
-bool ct_report(const ct_report_t *r)
+/* 换了围栏之后，用本轮已有的定位马上按新围栏重判一次，不用等下一个心跳。
+ * 本轮的定位是在联网之前拿到的，当时按旧围栏判过；换围栏时那次结果已被清零作废。 */
+#define CT_REJUDGE_MAX_AGE_S 120
+
+static void rejudge_with_fix(ct_report_t *r)
+{
+    if (!r->fix_ok || !r->fix.has_pos) {
+        ESP_LOGI(TAG, "围栏换了，但本轮没有合格定位：等下一次定位再判断");
+        return;
+    }
+    uint32_t age = ct_mono_s() - r->fix_mono_s;
+    if (r->fix_mono_s == 0 || age > CT_REJUDGE_MAX_AGE_S) {
+        ESP_LOGI(TAG, "围栏换了，但本轮定位已经是 %lu s 前的：不拿它判断", (unsigned long)age);
+        return;
+    }
+    ESP_LOGW(TAG, "围栏换了：用本轮 %lu s 前的定位按新围栏重判", (unsigned long)age);
+    fence_eval_t fe = fence_run_eval(r->fix.lat_deg, r->fix.lon_deg);
+    if (fe.step.entered_alarm || fe.step.left_alarm) r->reason = CT_REASON_FENCE;
+}
+
+bool ct_report(const ct_report_t *r_in)
 {
     char topic[64];
+    ct_report_t rr = *r_in;          /* 换围栏重判时可能把 reason 改成 fence */
+    const ct_report_t *r = &rr;
     /* 序号每次上报只取一次：重试时沿用，后台才能用 (id, boot, seq) 认出重复 */
     uint32_t seq = next_seq();
 
@@ -371,9 +404,28 @@ bool ct_report(const ct_report_t *r)
         topic_of(s_t_cfg, sizeof(s_t_cfg), "config");
         topic_of(s_t_stim, sizeof(s_t_stim), "stim");
         topic_of(s_t_diag, sizeof(s_t_diag), "diag");
-        const char *subs[] = { s_t_cfg, s_t_stim, CT_TOPIC_ALL_STIM, s_t_diag };
-        if (!mqtt_subscribe_collect(subs, 4, CT_DOWNLINK_WAIT_MS, on_downlink)) {
+        topic_of(s_t_fver, sizeof(s_t_fver), "fence_ver");
+        topic_of(s_t_fence, sizeof(s_t_fence), "fence");
+        const char *subs[] = { s_t_cfg, s_t_stim, CT_TOPIC_ALL_STIM, s_t_diag, s_t_fver, CT_TOPIC_ALL_FENCE_VER };
+        if (!mqtt_subscribe_collect(subs, 6, CT_DOWNLINK_WAIT_MS, on_downlink)) {
             ESP_LOGW(TAG, "订阅下行失败，本轮只上报");
+        } else {
+            /* 围栏内容只在版本号变了时才订阅（几百字节，不能每次连网都收，协议 §5.4）。
+             * 不用退订：clean session，断开连接订阅就没了 */
+            bool need_id = false, need_all = false;
+            ct_fence_fetch_needed(&need_id, &need_all);
+            if (need_id || need_all) {
+                const char *fs[2];
+                int nf = 0;
+                if (need_id)  fs[nf++] = s_t_fence;
+                if (need_all) fs[nf++] = CT_TOPIC_ALL_FENCE;
+                if (!mqtt_subscribe_collect(fs, nf, CT_DOWNLINK_WAIT_MS, on_downlink)) {
+                    ESP_LOGW(TAG, "拉取围栏失败，下次连网再试");
+                }
+            }
+            if (fence_run_sync()) {   /* 生效的围栏变了 → 判定状态清零 */
+                rejudge_with_fix(&rr);
+            }
         }
 
         bool ok = false;

@@ -21,6 +21,7 @@ typedef struct {
     bool     latched;      /* 整个睡眠窗口内有没有超阈值事件（来自 INT1_SRC 锁存位） */
     int      activity_mg;  /* 5 秒采样的平均帧差 mg；-1 = 没采（latched 为 0，或采样失败） */
     uint32_t now_s;        /* 单调秒（ct_mono_s()），用来算心跳和动作限频 */
+    bool     fence_fix;    /* 围栏有确认在进行中（fence_run_need_fix）：不上报的轮次也要定位 */
 } track_input_t;
 
 /* 这一轮要不要上报、为什么报（MQTT_PROTOCOL.md telemetry.reason） */
@@ -29,6 +30,7 @@ typedef enum {
     TRACK_RPT_BOOT,        /* 上电后第一轮 */
     TRACK_RPT_MOTION,      /* 有动作，且距上次动作上报 >= motion_min_s */
     TRACK_RPT_HEARTBEAT,   /* 距上次上报 >= heartbeat_min */
+    TRACK_RPT_FENCE,       /* 围栏确认出界 / 解除（定位之后才知道，由周期任务改写） */
 } track_report_t;
 
 typedef enum {
@@ -46,7 +48,7 @@ typedef struct {
     uint8_t       doubt;            /* 连续存疑轮数 */
     bool          mode_changed;     /* 这一轮切换了模式 */
     bool          cold_boot;        /* 这一轮是上电冷启动 */
-    bool          do_gnss;          /* 本轮要不要唤醒 GNSS（要上报且该原因的定位超时 > 0） */
+    bool          do_gnss;          /* 本轮要不要唤醒 GNSS（要上报且该原因的定位超时 > 0，或围栏要确认） */
     track_report_t report;          /* 本轮上报原因；NONE = 不联网 */
     int           still_min;        /* 距上次判定为「有动作」的分钟数；-1 = 开机以来没动过 */
 } track_output_t;
@@ -83,6 +85,10 @@ typedef struct {
 
 track_sleep_t track_sleep_plan(bool latched, uint32_t now_s);
 
+/* 围栏确认进行中、且本轮锁存位=1（牛在动）：这一觉最长 check_s，尽快拿到下一个确认点。
+ * 不动（A 长睡）不缩短：牛停在原地，下一个点也一样 */
+void track_sleep_apply_fence(track_sleep_t *p, bool latched, bool fence_fix);
+
 /* 记住「上一觉是怎么睡的」（RTC 内存，深睡不丢），醒来打印唤醒原因时用：
  * 同样是定时器叫醒，A 长睡到点 = 心跳到期，B 冷却到点 = 回来看这段时间有没有再动。 */
 typedef enum {
@@ -90,6 +96,7 @@ typedef enum {
     TRACK_SLEEP_A,          /* A 长睡：ext1 开，定时到心跳 */
     TRACK_SLEEP_B,          /* B 冷却：ext1 关，定时 check_s 或到下次能报运动 */
     TRACK_SLEEP_POLL,       /* 轮询（CT_WAKE_EXT1=0） */
+    TRACK_SLEEP_ALARM,      /* 围栏报警：light sleep 闪灯，结束后深睡一下马上醒 */
 } track_sleep_kind_t;
 
 void track_note_sleep(track_sleep_kind_t kind, uint32_t sleep_s, bool hb_due);

@@ -1,6 +1,6 @@
 # Cattle Tracker —— MQTT 协议 v1（中文版）
 
-状态：**草案 v1.0** —— 2026-11-20（第 2 版：增加 `ts_src=rtc`；上报失败也重置计时）。供固件（Yaozong）和后端评审。
+状态：**草案 v1.1** —— 2026-12-02（v1.1：电子围栏 `fence` / `fence_ver` 下行、`telemetry.fence`、`reason=fence`，固件 ≥ 0.5.0）。v1.0 —— 2026-11-20。供固件（Yaozong）和后端评审。
 固件分支：`p1-protocol`。Topic 前缀：`ct/v1/`。
 
 > 本文是 `MQTT_PROTOCOL.md`（英文）的中文对照版。两者内容一致；如有出入，以英文版为准（英文版是发给后端的正式契约）。
@@ -56,20 +56,27 @@
 | Topic | 方向 | QoS | Retained | 什么时候发 |
 |---|---|---|---|---|
 | `ct/v1/{id}/status` | 上行 | 1 | **是** | 每次连接，最先发 |
-| `ct/v1/{id}/telemetry` | 上行 | 1 | 否 | 每次上报（动作 / 心跳 / 开机 / 手动） |
+| `ct/v1/{id}/telemetry` | 上行 | 1 | 否 | 每次上报（动作 / 心跳 / 开机 / 手动 / 围栏） |
 | `ct/v1/{id}/event` | 上行 | 1 | 否 | 预留，给围栏事件用，v1.0 不使用 |
 | `ct/v1/{id}/config` | 下行 | 1 | **是** | 后台修改设置时 |
 | `ct/v1/{id}/stim` | 下行 | 1 | **是** | 刺激许可变更时 |
 | `ct/v1/all/stim` | 下行 | 1 | **是** | 全群刺激总闸（一键全关） |
-| `ct/v1/{id}/fence` | 下行 | 1 | **是** | 预留，格式待定（§5.4） |
+| `ct/v1/{id}/fence_ver` | 下行 | 1 | **是** | 单只围栏的版本号（§5.4），和 `fence` 一起改 |
+| `ct/v1/all/fence_ver` | 下行 | 1 | **是** | 全群围栏的版本号 |
+| `ct/v1/{id}/fence` | 下行 | 1 | **是** | 单只围栏内容（§5.4）。设备只在版本号变了时才订阅 |
+| `ct/v1/all/fence` | 下行 | 1 | **是** | 全群围栏内容 |
 | `ct/v1/{id}/diag` | 下行 | 1 | **是** | 仅测试阶段：一次性的 GNSS 诊断（§5.5） |
 
 ### 3.1 一次连接的顺序
 
 ```
 CONNECT  （clientId = id，clean session，keepalive 60 s）
-SUBSCRIBE ct/v1/{id}/config, ct/v1/{id}/stim, ct/v1/all/stim, ct/v1/{id}/diag   （QoS 1）
+SUBSCRIBE ct/v1/{id}/config, ct/v1/{id}/stim, ct/v1/all/stim, ct/v1/{id}/diag,
+          ct/v1/{id}/fence_ver, ct/v1/all/fence_ver                       （QoS 1）
   最多等 3 s 收 retained 消息；校验；应用；存入 NVS
+[只在 fence_ver 和已生效的版本不一样时]
+SUBSCRIBE ct/v1/{id}/fence 和/或 ct/v1/all/fence
+  最多等 3 s；校验；应用；存入 NVS（不退订：clean session，断开就没了）
 PUBLISH  ct/v1/{id}/status      （retained）—— 带上现在已生效的各项版本号
 PUBLISH  ct/v1/{id}/telemetry
 DISCONNECT
@@ -103,7 +110,7 @@ DISCONNECT
 | `ts_src` | string | `gnss`（本轮来自 RMC 的日期 + 时间）· `net`（本轮来自模组网络时间）· `rtc`（设备时钟：之前用 `gnss`/`net` 校准过，深睡期间一直在走）· `none`（上电以来从没校准过） |
 | `boot` | int | 上电计数（存 NVS）。每次冷启动 / 复位加 1，深睡唤醒不加 |
 | `seq` | int | 本次上电内的消息序号，从 1 开始。去重键 =（`id`, `boot`, `seq`） |
-| `reason` | string | `motion`（有动作）· `heartbeat`（心跳）· `boot`（上电后第一次上报）· `manual`（IO0 双击） |
+| `reason` | string | `motion`（有动作）· `heartbeat`（心跳）· `boot`（上电后第一次上报）· `manual`（IO0 双击）· `fence`（本轮确认出界，或报警解除，§5.4） |
 | `gps` | object \| `null` | 本轮没拿到定位时为 `null` |
 | `gps.lat` / `gps.lng` | number | 度 |
 | `gps.alt` | number | 海拔（米，来自 GGA）；拿不到时省略 |
@@ -118,6 +125,10 @@ DISCONNECT
 | `act.still_min` | int | 距上一次判定为 `motion` 过了多少分钟 |
 | `net.rssi` | int | 信号强度 dBm，来自 `AT+CSQ`；未知时省略 |
 | `stim` | bool | 设备上当前生效的刺激许可（§5.2） |
+| `fence` | object，可选 | 固件 ≥ 0.5.0，有生效的围栏时才有：`{ "st": "alarm", "d_m": -42.3, "src": "all", "ver": 3 }` |
+| `fence.st` | string | 判定状态：`safe`（界内 > U）· `near`（界内 ≤ U）· `suspect`（界外 ≤ U，或界外 > U 但还没连续确认）· `alarm`（已确认出界）· `none`（换了围栏后还没判断过） |
+| `fence.d_m` | number | 本轮这个点到边界的距离（米），**界内为正**。本轮没有合格定位就没有这个字段 |
+| `fence.src` / `fence.ver` | string / int | 生效的围栏来自 `id`（单只）还是 `all`（全群），以及它的版本 |
 
 ### 4.2 `status`（retained）
 
@@ -127,7 +138,7 @@ DISCONNECT
   "id": "CT-001", "imei": "865058080796511", "iccid": "8986…",
   "fw": "0.3.0", "hw": "Cattle_T-A",
   "boot": 7, "reset": "deepsleep",
-  "applied": { "cfg_ver": 3, "stim_ver": 2, "all_stim_ver": 1, "fence_ver": 0, "diag_ver": 0 },
+  "applied": { "cfg_ver": 3, "stim_ver": 2, "all_stim_ver": 1, "fence_ver": 0, "all_fence_ver": 2, "diag_ver": 0 },
   "cfg": { "heartbeat_min": 10, "motion_min_s": 300, "check_s": 60,
            "fix_timeout_s": 90, "hb_fix_timeout_s": 30, "motion_th_mg": 20 },
   "err": null
@@ -139,7 +150,7 @@ DISCONNECT
 | `reset` | 本次启动的 ESP32 复位原因：`poweron` · `deepsleep` · `sw` · `panic` · `wdt` · `brownout` · `other` |
 | `applied.*_ver` | 各类下行当前生效的版本号；`0` = 从没收到过（使用固件默认值） |
 | `cfg` | **实际生效**的配置（已补全默认值、通过校验） |
-| `err` | `null`，或最近一次被拒收的下行，例如 `{ "topic": "config", "ver": 4, "reason": "heartbeat_min must be an integer 5-1440" }`。`topic` 取值为 `config` · `stim` · `all/stim` · `diag`。同一 topic 之后有消息被成功应用时清除 |
+| `err` | `null`，或最近一次被拒收的下行，例如 `{ "topic": "config", "ver": 4, "reason": "heartbeat_min must be an integer 5-1440" }`。`topic` 取值为 `config` · `stim` · `all/stim` · `diag` · `fence` · `all/fence` · `fence_ver` · `all/fence_ver`。同一 topic 之后有消息被成功应用时清除 |
 | `diag` | 只有编译了 GNSS 诊断（§5.5）、并且做过诊断的固件才有：进行中为 `running`，之后是最近一次诊断的汇总（存在 Flash 里）。否则没有这个字段 |
 
 因为是 retained，即使设备在睡觉，`status` 也始终保存着它最近一次的身份、固件版本和已生效的版本号。
@@ -198,7 +209,7 @@ DISCONNECT
 - `ct/v1/{id}/stim` 从没收到过 → `false`（安全默认）。
 - `ct/v1/all/stim` 从没收到过 → 不起拦截作用。它是一键全关的总闸，后台初始化时应先发布一次 `{ "ver": 1, "enabled": true }`。
 - `enabled: true` 的意思是固件围栏逻辑**可以**警告和刺激，它本身永远不会引发刺激。
-- v1.0 固件还没有围栏逻辑：这个值只存储、只回报（`telemetry.stim`、`status.applied`），不产生任何效果。
+- 固件 0.5.0 的围栏只报警（LED / 蜂鸣器），不电击：这个值只存储、只回报（`telemetry.stim`、`status.applied`），不产生任何效果。围栏报警**不受**这个许可控制，只看 `fence.enabled`。
 
 ### 5.3 后台显示什么
 
@@ -208,6 +219,73 @@ DISCONNECT
 | 等待设备 | 最后发布的版本 ≠ `status.applied.<x>_ver`，设备还没重新连上 |
 | 被拒收 | `status.err.ver` == 最后发布的版本 |
 | 离线 | 超过 `1.5 × heartbeat_min` 没有 `telemetry` |
+
+### 5.4 `fence` / `fence_ver` —— 电子围栏（v1.1，固件 ≥ 0.5.0）
+
+**围栏由项圈自己判断**：后台只下发围栏和开关，没有任何消息能直接命令设备报警或放电（§1.2）。
+
+#### 为什么分成版本号和内容两个 topic
+
+retained 消息在**每次**订阅时都会被 broker 重推。32 个顶点的围栏约 800 字节，项圈走动时一天上线几百次，
+每次都收一遍会多出约 0.5 MB/天。所以：
+
+- `fence_ver` 很小（`{"ver":3}`），每次连网都订阅；
+- `fence` 只在 `fence_ver.ver` 和设备已生效的版本**不一样**时才订阅一次；
+- 被拒收过的版本不会再去拉（直到后台发新版本），避免坏围栏每次都浪费流量。
+
+**后台发布顺序**：先发 `fence`，再发 `fence_ver`，两者的 `ver` 相同。两个都 retained、QoS 1。
+**不要清空**这两个 topic 的 retained：要关掉围栏就发 `{"enabled": false}`。设备收到空 payload 会忽略。
+
+#### 内容
+
+```json
+{ "ver": 3, "enabled": true,
+  "poly": [[22.69983, 114.20135], [22.70012, 114.20201], [22.69950, 114.20230]],
+  "u_m": 30, "n_confirm": 2 }
+```
+
+| 字段 | 默认 | 范围 | 含义 |
+|---|---|---|---|
+| `enabled` | —— | bool，必填（除非用 `use`） | `false` = 关闭围栏 |
+| `poly` | —— | 3–32 个 `[lat, lng]` | WGS-84，度；首尾不重复。`enabled: true` 时必填 |
+| `u_m` | 30 | 10–200 | **定位误差缓冲 U**（米） |
+| `n_confirm` | 2 | 1–5 | 连续几个点确认出界；解除报警也用同一个数 |
+| `use` | —— | 只能是 `"all"`，只能用在 `ct/v1/{id}/fence` | 跟随全群围栏（撤销单只设置） |
+
+多边形校验（不通过就整条拒收，`status.err` 报原因）：顶点 3–32 个、坐标在范围内、任一顶点离第一个顶点 ≤ 20 km、
+相邻顶点不重复（≥ 0.5 m）、面积 ≥ 100 m²、**不能自相交**。凹多边形可以。
+
+#### 单只和全群
+
+- 单只 = 多边形 → 用单只的。单只 = `enabled: false` → 这只**不参与**围栏（不跟随全群）。
+- 单只没收到过，或 `use: "all"` → 用全群的。全群也没有或关闭 → 无围栏。
+- 生效的围栏换了（来源或版本变了）→ 判定状态清零，正在报警的会解除，用新围栏重新判断。
+  如果这次连网之前刚拿到合格定位（2 分钟内），收到新围栏后**马上用它按新围栏判断一次**，
+  结果就带在同一轮的 telemetry 里（进入报警时 `reason = "fence"`），不用等下一次定位。
+
+#### 判定（固件）
+
+d = 这个点到多边形边界的距离，界内为正。只用合格的定位（`fix_fail`、沿用旧位置的都不算）。
+
+| 区间 | 状态 | 动作 |
+|---|---|---|
+| d > U | `safe` | —— |
+| 0 < d ≤ U | `near` | 只记录 |
+| −U ≤ d ≤ 0 | `suspect` | 不动作 |
+| d < −U | `suspect`，计数 +1 | 连续 `n_confirm` 个点 → `alarm` |
+| d < −2U | `alarm` | 单点直接确认（快速通道，2 倍写死在固件里） |
+| 报警中 d > U | `alarm`，计数 +1 | 连续 `n_confirm` 个点 → 解除，回 `safe` |
+
+- 状态是 `suspect`，或报警中已有点回到界内 → 下一轮醒来**强制定位**（不上报的轮次也定位）；
+  牛在动时这一觉最长 `check_s`。牛不动（长睡）时不额外唤醒。
+- 进入 / 解除报警的那一轮**立即上报**，`reason = "fence"`。其余判定只随正常上报带出（`telemetry.fence`）。
+- 报警状态存在 NVS 里，复位后还在。
+
+#### 报警输出（固件 0.5.0）
+
+- 不电击，不看 `stim` 许可。
+- CONN_LED（IO45）闪烁；ESP_LED（IO46）间歇亮（亮 1 s / 灭 2 s），模拟以后外接的有源蜂鸣器。
+- 报警期间设备不进 deep sleep，改用 light sleep（约 0.3 mA + LED 电流），报警解除后回到 deep sleep。
 
 ### 5.5 `diag` —— GNSS 诊断（仅测试阶段）
 
@@ -254,12 +332,6 @@ DISCONNECT
 | `sats_avg`、`sats_view` | 平均参与解算的卫星数（GGA）；每个星座最多同时跟踪到几颗 |
 | `snap_epe_m`、`epe_60s_m`、`epe_300s_m`、`epe_ref_m`、`n_epe` | 固件 ≥ 0.4.3：模组自估的水平误差（`$PQTMEPE`），分别对应 `snap_err_m` / `err_60s_m` / `err_300s_m` 同一时刻，以及参考窗口内的中位数、带 EPE 的历元数。和真实偏差对照，看 EPE 靠不靠得住 |
 
-### 5.4 `fence` —— 预留
-
-格式取决于围栏判定的方式：用 GNSS 自带围栏，还是固件做点在多边形内的判断。台架实测正在进行。
-预计是一组多边形，WGS-84 坐标，顶点数有固件规定的上限。
-**后台现在就应该把围栏存在服务端**，但在 v1.1 定义好格式之前，不要往这个 topic 发布。
-
 ---
 
 ## 6. 固件默认值和时序（开发阶段）
@@ -283,7 +355,7 @@ DISCONNECT
 | 传输 | TCP 1883 | **TLS 8883**（EG800 `AT+QSSLCFG`，CA 证书存在模组里） |
 | 凭据 | 共用测试账号 | **每个项圈独立**的用户名 / 密码（或客户端证书），存在设备 NVS 里 |
 | Client ID | `{id}` | `{id}` |
-| ACL（建议） | —— | 设备 `{id}` 只能发布 `ct/v1/{id}/status|telemetry|event`，只能订阅 `ct/v1/{id}/config|stim|fence` 和 `ct/v1/all/stim` |
+| ACL（建议） | —— | 设备 `{id}` 只能发布 `ct/v1/{id}/status|telemetry|event`，只能订阅 `ct/v1/{id}/config|stim|diag|fence|fence_ver` 和 `ct/v1/all/stim|fence|fence_ver` |
 
 ---
 
@@ -296,7 +368,7 @@ DISCONNECT
 
 ## 9. 待后端团队回答的问题
 
-1. **下行大小上限**：EG800 的接收缓冲限制了 retained 消息的大小。固件会实测并定一个上限（预计 ≥ 1 KB），围栏几何必须放得下。
+1. **下行大小上限**：EG800 的接收缓冲限制了 retained 消息的大小。固件收下行的缓冲是 4 KB，围栏最多 32 个顶点（约 800 字节）；EG800 一次能推多长的消息还要实测。
 2. **每个项圈独立凭据的形式**：用户名 / 密码，还是 X.509 客户端证书？怎么生成？怎么交给工厂写进 NVS？
 3. **`all/stim` 的范围**：一个全群总闸，还是按牧场 / 按分组（`ct/v1/group/{gid}/stim`）？
 4. **时间**：设备的 `ts` 能否作为历史记录的时间依据？后台是否同时记录接收时间？（建议两个都存。）

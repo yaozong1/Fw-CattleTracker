@@ -118,6 +118,11 @@ track_output_t track_decide(track_input_t in)
     out.fix_timeout_sec = (out.report == TRACK_RPT_HEARTBEAT) ? c->hb_fix_timeout_s
                                                               : c->fix_timeout_s;
     out.do_gnss   = (out.report != TRACK_RPT_NONE) && (out.fix_timeout_sec > 0);
+    if (in.fence_fix && !out.do_gnss) {
+        /* 围栏在等下一个确认点：不上报（或心跳不开 GNSS）也定位一次，超时按走动的算 */
+        out.do_gnss = true;
+        out.fix_timeout_sec = c->fix_timeout_s;
+    }
     out.still_min = s_have_motion ? (int)((now - s_last_motion_s) / 60U) : -1;
 
     s_last_in  = in;
@@ -203,12 +208,19 @@ track_sleep_t track_sleep_plan(bool latched, uint32_t now_s)
     return p;
 }
 
+void track_sleep_apply_fence(track_sleep_t *p, bool latched, bool fence_fix)
+{
+    uint32_t cs = ct_cfg()->check_s;
+    if (fence_fix && latched && p->sleep_s > cs) p->sleep_s = cs;
+}
+
 const char *track_report_str(track_report_t r)
 {
     switch (r) {
         case TRACK_RPT_BOOT:      return "boot";
         case TRACK_RPT_MOTION:    return "motion";
         case TRACK_RPT_HEARTBEAT: return "heartbeat";
+        case TRACK_RPT_FENCE:     return "fence";
         default:                  return "none";
     }
 }

@@ -22,6 +22,7 @@
 #include "device_id.h"
 #include "ct_config.h"
 #include "gnss_diag.h"
+#include "fence_run.h"
 
 static const char *TAG = "APP";
 
@@ -102,6 +103,10 @@ void app_main(void)
                         ESP_LOGI(TAG, " 唤醒原因：【冷却定时器】冷却 B 的 %lu s 到了 → 看这段时间有没有再动%s",
                                  (unsigned long)ps, hb ? "；心跳也到期了" : "");
                         break;
+                    case TRACK_SLEEP_ALARM:
+                        ESP_LOGI(TAG, " 唤醒原因：【围栏报警】light sleep（计划 %lu s）结束%s",
+                                 (unsigned long)ps, hb ? "；心跳也到期了" : "");
+                        break;
                     case TRACK_SLEEP_POLL:
                         ESP_LOGI(TAG, " 唤醒原因：【轮询定时器】每 %lu s 醒来看一次锁存%s",
                                  (unsigned long)ps, hb ? "；心跳也到期了" : "");
@@ -136,15 +141,19 @@ void app_main(void)
         // 解除 deep sleep 期间的引脚保持，否则后面 gpio_set_level 写不进去
         deep_sleep_release_pins();
 
-        /* 开机指示：ESP_LED 按启动次数闪（最多 5 下）。
-         * 串口在深睡时会断开，这个闪灯是不依赖串口就能确认"确实醒了"的证据。 */
-        gpio_reset_pin(LED_ESP_PIN);
+        /* 开机指示：CONN_LED 按启动次数闪（最多 5 下）。
+         * 串口在深睡时会断开，这个闪灯是不依赖串口就能确认"确实醒了"的证据。
+         * ESP_LED（IO46）留给蜂鸣器，平时不亮。两颗都先写低再切输出，
+         * 不用 gpio_reset_pin()：它会打开内部上拉（CLAUDE.md 5.2），蜂鸣器会响一下。 */
+        gpio_set_level(LED_ESP_PIN, 0);
         gpio_set_direction(LED_ESP_PIN, GPIO_MODE_OUTPUT);
+        gpio_set_level(LED_CONN_PIN, 0);
+        gpio_set_direction(LED_CONN_PIN, GPIO_MODE_OUTPUT);
         int blinks = (int)(s_boot_count > 5 ? 5 : s_boot_count);
         for (int i = 0; i < blinks; ++i) {
-            gpio_set_level(LED_ESP_PIN, 1);
+            gpio_set_level(LED_CONN_PIN, 1);
             vTaskDelay(pdMS_TO_TICKS(80));
-            gpio_set_level(LED_ESP_PIN, 0);
+            gpio_set_level(LED_CONN_PIN, 0);
             vTaskDelay(pdMS_TO_TICKS(120));
         }
     }
@@ -162,6 +171,9 @@ void app_main(void)
 #endif
         devid_console_window(CT_PROVISION_WINDOW_MS);
     }
+
+    // 1.0b 围栏判定状态（RTC / NVS）；报警中会马上开始用 ESP_LED 模拟蜂鸣器
+    fence_run_init();
 
     // 1.1 IO0 按键手势：双击打开围栏供电轨，长按关回安全状态
     button_module_start();

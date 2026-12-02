@@ -10,6 +10,7 @@
 #include "ct_proto.h"
 #include "gnss_diag.h"
 #include "ct_config.h"
+#include "fence_run.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -122,10 +123,17 @@ void send_at_command(const char* command)
 {
     // 清空接收缓冲区
     uart_flush_input(UART_EG800_NUM);
-    char cmd_with_crlf[256];
+    char cmd_with_crlf[400];
     snprintf(cmd_with_crlf, sizeof(cmd_with_crlf), "%s\r\n", command);
     uart_write_bytes(UART_EG800_NUM, cmd_with_crlf, strlen(cmd_with_crlf));
-    ESP_LOGI("UART1", "Sent: %s", command);
+    /* AT+QMTCONN 带 MQTT 用户名和密码，日志里只打到 Client ID 为止 */
+    if (strncmp(command, "AT+QMTCONN=", 11) == 0) {
+        const char *c1 = strchr(command + 11, ',');
+        const char *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
+        ESP_LOGI("UART1", "Sent: %.*s,\"***\",\"***\"", c2 ? (int)(c2 - command) : 11, command);
+    } else {
+        ESP_LOGI("UART1", "Sent: %s", command);
+    }
 }
 
 bool wait_for_ok(uint32_t timeout_ms)
@@ -774,53 +782,76 @@ bool mqtt_subscribe_collect(const char *const topics[], int n_topics,
 {
     static uint16_t s_sub_id = 0;
     static char     buf[SUBCOLLECT_BUF];   /* 静态：周期任务栈放不下 4 KB */
-
-    s_sub_id = (uint16_t)((s_sub_id % 65535U) + 1U);
-    char cmd[256];
-    int k = snprintf(cmd, sizeof(cmd), "AT+QMTSUB=0,%u", (unsigned)s_sub_id);
-    for (int i = 0; i < n_topics && k < (int)sizeof(cmd); ++i) {
-        k += snprintf(cmd + k, sizeof(cmd) - k, ",\"%s\",1", topics[i]);
-    }
-    char want[32];
-    snprintf(want, sizeof(want), "+QMTSUB: 0,%u,0", (unsigned)s_sub_id);
+    static char     cmd[384];
 
     uart_flush_input(UART_EG800_NUM);
-    send_at_command(cmd);
-
     int len = 0;
-    bool suback = false;
-    TickType_t t0 = xTaskGetTickCount(), t_ack = 0;
     buf[0] = '\0';
+    bool suback = true;
+    bool full = false;
 
-    while (1) {
-        TickType_t now = xTaskGetTickCount();
-        if (!suback && (now - t0) > pdMS_TO_TICKS(SUBACK_TIMEOUT_MS)) break;
-        if (suback && (now - t_ack) > pdMS_TO_TICKS(window_ms)) break;
+    /* 读模组输出追加到 buf；返回 false = 缓冲满了 */
+    #define SUB_PULL()  do {                                                            \
+        size_t avail_ = 0;                                                              \
+        uart_get_buffered_data_len(UART_EG800_NUM, &avail_);                            \
+        if (avail_ > 0 && len < SUBCOLLECT_BUF - 1) {                                   \
+            int n_ = (int)avail_;                                                       \
+            if (n_ > SUBCOLLECT_BUF - 1 - len) n_ = SUBCOLLECT_BUF - 1 - len;           \
+            int r_ = uart_read_bytes(UART_EG800_NUM, (uint8_t *)buf + len, n_, 0);      \
+            if (r_ > 0) { len += r_; buf[len] = '\0'; }                                \
+        } else {                                                                        \
+            if (len >= SUBCOLLECT_BUF - 1) full = true;                                 \
+            vTaskDelay(pdMS_TO_TICKS(20));                                              \
+        }                                                                               \
+    } while (0)
 
-        size_t avail = 0;
-        uart_get_buffered_data_len(UART_EG800_NUM, &avail);
-        if (avail > 0 && len < SUBCOLLECT_BUF - 1) {
-            int want_n = (int)avail;
-            if (want_n > SUBCOLLECT_BUF - 1 - len) want_n = SUBCOLLECT_BUF - 1 - len;
-            int r = uart_read_bytes(UART_EG800_NUM, (uint8_t *)buf + len, want_n, 0);
-            if (r > 0) { len += r; buf[len] = '\0'; }
-            if (!suback && strstr(buf, want)) {
-                suback = true;
-                t_ack = xTaskGetTickCount();
-            }
-            if (!suback && strstr(buf, "ERROR")) break;
-        } else {
-            if (len >= SUBCOLLECT_BUF - 1) {
-                ESP_LOGW(TAG, "下行缓冲满（%d B），后面的丢弃", SUBCOLLECT_BUF);
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(20));
+    /* EG800 一条 AT+QMTSUB 最多只接受 4 个 topic（实测 6 个回 ERROR，2026-12-02），
+     * 所以按 MQTT_SUB_MAX_PER_CMD 分批：每批等到自己的 SUBACK 再发下一批。
+     * 前一批的 retained 可能在等下一批 SUBACK 时就到了 —— 都追加在同一个 buf 里，最后统一解析。
+     * 全部 SUBACK 之后只等一次 window_ms，总耗时和以前一条命令差不多。 */
+    for (int start = 0; start < n_topics && suback && !full; start += MQTT_SUB_MAX_PER_CMD) {
+        int end = start + MQTT_SUB_MAX_PER_CMD;
+        if (end > n_topics) end = n_topics;
+        s_sub_id = (uint16_t)((s_sub_id % 65535U) + 1U);
+        int k = snprintf(cmd, sizeof(cmd), "AT+QMTSUB=0,%u", (unsigned)s_sub_id);
+        for (int i = start; i < end && k < (int)sizeof(cmd); ++i) {
+            k += snprintf(cmd + k, sizeof(cmd) - k, ",\"%s\",1", topics[i]);
+        }
+        char want[32];
+        snprintf(want, sizeof(want), "+QMTSUB: 0,%u,0", (unsigned)s_sub_id);
+        int mark = len;                    /* 只在这次命令之后的输出里找 SUBACK / ERROR */
+
+        /* send_at_command 会清 UART 输入：先把已经到的 retained 收进 buf 再发 */
+        SUB_PULL();
+        mark = len;
+        uart_write_bytes(UART_EG800_NUM, cmd, strlen(cmd));
+        uart_write_bytes(UART_EG800_NUM, "\r\n", 2);
+        ESP_LOGI("UART1", "Sent: %s", cmd);
+
+        TickType_t t0 = xTaskGetTickCount();
+        bool ok = false;
+        while ((xTaskGetTickCount() - t0) <= pdMS_TO_TICKS(SUBACK_TIMEOUT_MS) && !full) {
+            SUB_PULL();
+            if (strstr(buf + mark, want)) { ok = true; break; }
+            if (strstr(buf + mark, "ERROR")) break;
+        }
+        if (!ok) {
+            suback = false;
+            ESP_LOGW(TAG, "订阅没有收到 SUBACK（%s）：%d 个 topic 的第 %d–%d 个",
+                     strstr(buf + mark, "ERROR") ? "ERROR" : "超时", n_topics, start + 1, end);
         }
     }
 
-    if (!suback) {
-        ESP_LOGW(TAG, "订阅没有收到 SUBACK（%s）", strstr(buf, "ERROR") ? "ERROR" : "超时");
+    /* 全部订阅成功后，等 retained 推完 */
+    if (suback) {
+        TickType_t t_ack = xTaskGetTickCount();
+        while ((xTaskGetTickCount() - t_ack) <= pdMS_TO_TICKS(window_ms) && !full) {
+            SUB_PULL();
+        }
     }
+    if (full) ESP_LOGW(TAG, "下行缓冲满（%d B），后面的丢弃", SUBCOLLECT_BUF);
+    #undef SUB_PULL
+
     int n = parse_qmtrecv(buf, len, cb);
     ESP_LOGI(TAG, "订阅 %d 个 topic，%s，收到 %d 条下行", n_topics,
              suback ? "SUBACK OK" : "SUBACK 失败", n);
@@ -1282,6 +1313,7 @@ static void manual_publish_task(void *pv)
         .reason     = CT_REASON_MANUAL,
         .gnss_tried = false,
         .fix_ok     = now_ok,
+        .fix_mono_s = now_ok ? ct_mono_s() : 0,
         .ttff_s     = -1.0f,
         .fix        = now_ep,
         .act_event  = NULL,
@@ -1413,6 +1445,16 @@ static void enter_deep_sleep_cycle(uint32_t seconds, bool arm_ext1, uint32_t hb_
     motion_sensor_power_down();
 #endif
 
+    /* 围栏报警中：这一觉改成 light sleep 闪灯（RAM、GPIO 电平都保持，加速度计已布防）。
+     * 睡满或被晃醒后，再深睡 10 ms 马上醒 —— 醒来照常从 app_main 走一遍，读锁存位、判断要不要报。
+     * 原来是长睡 A（ext1 开）才在 IO17 变高时提前结束；冷却 B 本来就不理会晃动，这里也一样。 */
+    const uint32_t planned_s = seconds;
+    bool alarm_sleep = fence_run_alarm();
+    if (alarm_sleep) {
+        fence_alarm_light_sleep(seconds, arm_ext1 && acc_armed);
+        arm_ext1 = false;
+    }
+
     // 锁住 RTC GPIO 的电平（GNSS 供电必须保持，围栏引脚必须保持低）
     deep_sleep_prepare_pins();
 
@@ -1446,6 +1488,11 @@ static void enter_deep_sleep_cycle(uint32_t seconds, bool arm_ext1, uint32_t hb_
     arm_ext1 = false;
 #endif
 
+    if (alarm_sleep) {
+        esp_sleep_enable_timer_wakeup(10 * 1000ULL);       /* light sleep 已经睡过了，马上醒 */
+        track_note_sleep(TRACK_SLEEP_ALARM, planned_s, planned_s >= hb_left_s);
+        ESP_LOGI("SLEEP", "deep sleep 10 ms（报警 light sleep 之后，马上醒）");
+    } else {
     esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
     /* 记下这一觉的睡法，醒来好分清是「心跳定时器」还是「冷却定时器」 */
     track_note_sleep(arm_ext1 ? TRACK_SLEEP_A : (CT_WAKE_EXT1 ? TRACK_SLEEP_B : TRACK_SLEEP_POLL),
@@ -1453,6 +1500,7 @@ static void enter_deep_sleep_cycle(uint32_t seconds, bool arm_ext1, uint32_t hb_
     ESP_LOGI("SLEEP", "deep sleep：%s，定时 %lu s%s（醒来从 app_main 重新开始）",
              arm_ext1 ? "A 长睡" : (CT_WAKE_EXT1 ? "B 冷却" : "轮询"),
              (unsigned long)seconds, arm_ext1 ? " + IO17 加速度计中断" : "");
+    }
 
 #if DEEPSLEEP_WAKE_ON_BUTTON
     /* IO0 低电平唤醒。
@@ -1501,6 +1549,7 @@ static ct_reason_t reason_of(track_report_t r)
         case TRACK_RPT_BOOT:      return CT_REASON_BOOT;
         case TRACK_RPT_MOTION:    return CT_REASON_MOTION;
         case TRACK_RPT_HEARTBEAT: return CT_REASON_HEARTBEAT;
+        case TRACK_RPT_FENCE:     return CT_REASON_FENCE;
         default:                  return CT_REASON_NONE;
     }
 }
@@ -1510,6 +1559,7 @@ static ct_reason_t reason_of(track_report_t r)
 static void cycle_sleep(bool latched)
 {
     track_sleep_t sp = track_sleep_plan(latched, ct_mono_s());
+    track_sleep_apply_fence(&sp, latched, fence_run_need_fix());
     ESP_LOGI("TRACK", "睡眠计划：锁存=%d -> %s %lu s（距心跳 %lu s）",
              (int)latched,
              sp.arm_ext1 ? "A 长睡(ext1)" : (CT_WAKE_EXT1 ? "B 冷却" : "轮询"),
@@ -1543,7 +1593,9 @@ void gps_mqtt_cycle_task(void* pv)
 
         /* ---- 1) 运动判定 + 上报决策 ----
          * 放在唤醒 GNSS 之前：不上报的轮次 GNSS 一直在 Backup，RESET_N 都不用打。 */
-        track_input_t ti = { .latched = true, .activity_mg = -1, .now_s = ct_mono_s() };
+        fence_run_sync();       /* 冷启动或上一轮下行换了围栏：先对齐判定状态 */
+        track_input_t ti = { .latched = true, .activity_mg = -1, .now_s = ct_mono_s(),
+                             .fence_fix = fence_run_need_fix() };
         ti.latched = motion_read_and_clear_latch();
         if (ti.latched) {
             ti.activity_mg = motion_activity_mg(MOTION_WINDOW_MS, NULL, NULL);
@@ -1552,12 +1604,13 @@ void gps_mqtt_cycle_task(void* pv)
         }
         track_output_t td = track_decide(ti);
 
-        ESP_LOGW("TRACK", "第 %lu 轮｜锁存=%d 活动=%d mg -> %s%s｜%s",
+        ESP_LOGW("TRACK", "第 %lu 轮｜锁存=%d 活动=%d mg -> %s%s｜%s%s",
                  (unsigned long)track_cycles(), (int)ti.latched, ti.activity_mg,
                  track_event_str(td.event), td.cold_boot ? "(冷启动)" : "",
-                 td.report == TRACK_RPT_NONE ? "不上报" : track_report_str(td.report));
+                 td.report == TRACK_RPT_NONE ? "不上报" : track_report_str(td.report),
+                 ti.fence_fix ? "｜围栏确认中，强制定位" : "");
 
-        if (td.report == TRACK_RPT_NONE) {
+        if (td.report == TRACK_RPT_NONE && !td.do_gnss) {
             /* gnss_init() 切 IO2 方向时可能给出复位脉冲把它叫醒，醒着没人管就是 40 mA 整个窗口 */
             gnss_ensure_standby_fast();
             modem_power_enable(false);
@@ -1595,6 +1648,7 @@ void gps_mqtt_cycle_task(void* pv)
 
             if (accepted) {
                 rp.fix_ok = true;
+                rp.fix_mono_s = ct_mono_s();
                 rp.ttff_s = (float)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS) / 1000.0f;
                 gnss_last_location.lat_deg = rp.fix.lat_deg;   /* 让其它地方看到的也是这一点 */
                 gnss_last_location.lon_deg = rp.fix.lon_deg;
@@ -1602,6 +1656,12 @@ void gps_mqtt_cycle_task(void* pv)
                          rp.fix.lat_deg, rp.fix.lon_deg, rp.fix.sats, rp.fix.hdop, rp.ttff_s);
                 if (!ct_time_from_gnss()) {
                     ESP_LOGW("GPS", "RMC 没有日期，本轮不用 GNSS 校时");
+                }
+                /* 围栏判定：只用合格的定位（定位失败 / 沿用旧位置都不算） */
+                fence_eval_t fe = fence_run_eval(rp.fix.lat_deg, rp.fix.lon_deg);
+                if (fe.step.entered_alarm || fe.step.left_alarm) {
+                    rp.reason = CT_REASON_FENCE;
+                    if (td.report == TRACK_RPT_NONE) td.report = TRACK_RPT_FENCE;
                 }
 #if ENABLE_DEEP_SLEEP
                 app_note_fix_ok();
@@ -1612,6 +1672,15 @@ void gps_mqtt_cycle_task(void* pv)
             }
         } else {
             ESP_LOGI("GPS", "心跳配置为不开 GNSS（hb_fix_timeout_s=0）");
+        }
+
+        /* 只为围栏确认而定位、状态又没变 → 不联网，直接睡 */
+        if (td.report == TRACK_RPT_NONE) {
+            ESP_LOGI("TRACK", "围栏确认定位完成，报警状态没变，本轮不上报");
+            gnss_enter_standby2();
+            modem_power_enable(false);
+            cycle_sleep(ti.latched);
+            continue;
         }
 
         /* ---- 3) 上报：不管有没有定位 ---- */
