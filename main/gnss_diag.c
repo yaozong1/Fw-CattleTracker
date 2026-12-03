@@ -15,6 +15,10 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "driver/usb_serial_jtag.h"
+#include "driver/uart.h"
+#include "driver/gpio.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 
 #include "gnss_module.h"
 #include "mqtt_module.h"
@@ -776,6 +780,102 @@ static void do_dump(void)
     uw("# ===== CT GNSS DIAG END =====\r\n");
 }
 
+/* ======================= GNSS 透传（P2 USB <-> LC760Z UART2） =======================
+ * CT-DIAG 窗口里输入 gnss 进入。电脑上可以用 tools/gnss_console.py 或移远 QGNSS 直接和模组对话。
+ * 只有「上电 / 复位 + P2 接着电脑 + 15 s 内输入 gnss」才会进来；平时不会运行。
+ * 进入后：
+ *   - 关掉全部日志（不能混进透传的数据流）；
+ *   - GNSS 上电，RESET_N 脉冲把它从 Backup 叫醒；EG800 保持断电；不睡眠；
+ *   - 固件不解析 GNSS 数据，原样双向转发（二进制命令也可以）；
+ *   - CONN_LED 常亮表示在透传。
+ * 电脑发 ESC ESC "CTRST" CR（7 字节）→ 固件给 RESET_N 一个 120 ms 低脉冲：把模组从 Backup 叫醒，
+ * 和项圈平时的唤醒方式一样（进 Backup 用的 CFG-SLEEP 电脑自己发）。这 7 字节照样转发给模组，模组当垃圾丢掉。
+ * 退出：按复位。另外两道保护（防止忘了复位就放回去，一直不上报）：
+ *   - USB 拔掉超过 CT_PASSTHRU_UNPLUG_S 秒 → 自动重启；
+ *   - 电脑 CT_PASSTHRU_IDLE_MIN 分钟没发过任何东西、也没在读 → 自动重启。 */
+#ifndef CT_PASSTHRU_UNPLUG_S
+#define CT_PASSTHRU_UNPLUG_S 5
+#endif
+#ifndef CT_PASSTHRU_IDLE_MIN
+#define CT_PASSTHRU_IDLE_MIN 30
+#endif
+
+static void gnss_passthrough(void)
+{
+    uw("\r\n===== GNSS 透传：P2 USB <-> LC760Z（115200 8N1）=====\r\n");
+    uw("按复位退出。USB 拔掉 5 s 或 30 min 无收发会自动重启。日志已关闭。\r\n");
+    vTaskDelay(pdMS_TO_TICKS(50));
+    esp_log_level_set("*", ESP_LOG_NONE);
+
+    modem_power_enable(false);
+    gpio_set_level(LED_CONN_PIN, 1);
+
+    uart_config_t c = {
+        .baud_rate = GNSS_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+    };
+    uart_driver_install(GNSS_UART_NUM, 8192, 1024, 0, NULL, 0);
+    uart_param_config(GNSS_UART_NUM, &c);
+    uart_set_pin(GNSS_UART_NUM, GNSS_UART_TX, GNSS_UART_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+
+    /* 和 gnss_init() 一样：先写电平再切方向，不让 GNSS 掉一次电 */
+    gnss_enable(true);
+    gpio_set_direction(GNSS_EN_PIN, GPIO_MODE_OUTPUT);
+    gnss_reset_release();
+    gpio_set_direction(GNSS_RST_PIN, GPIO_MODE_OUTPUT);
+    gnss_exit_backup_via_reset();          /* Backup 只能用 RESET_N 叫醒 */
+
+    static const uint8_t ESC_RST[] = { 0x1B, 0x1B, 'C', 'T', 'R', 'S', 'T', '\r' };
+    size_t esc_i = 0;
+    static uint8_t buf[512];
+    int64_t last_host = esp_timer_get_time();     /* 最近一次电脑发来数据 / 读走数据 */
+    int64_t unplug_since = 0;
+    while (1) {
+        int64_t now = esp_timer_get_time();
+
+        /* 电脑 -> GNSS */
+        int n = usb_serial_jtag_read_bytes(buf, sizeof(buf), pdMS_TO_TICKS(5));
+        if (n > 0) {
+            uart_write_bytes(GNSS_UART_NUM, (const char *)buf, n);
+            last_host = now;
+            for (int i = 0; i < n; ++i) {
+                esc_i = (buf[i] == ESC_RST[esc_i]) ? esc_i + 1 : (buf[i] == ESC_RST[0] ? 1 : 0);
+                if (esc_i == sizeof(ESC_RST)) {
+                    esc_i = 0;
+                    gnss_reset_assert();               /* RESET_N 低 */
+                    vTaskDelay(pdMS_TO_TICKS(120));    /* >= 100 ms，和 gnss_exit_backup_via_reset 一样 */
+                    gnss_reset_release();
+                }
+            }
+        }
+
+        /* GNSS -> 电脑。电脑不读时 USB 发送缓冲会满：丢掉，不阻塞 */
+        size_t avail = 0;
+        uart_get_buffered_data_len(GNSS_UART_NUM, &avail);
+        while (avail > 0) {
+            int r = uart_read_bytes(GNSS_UART_NUM, buf, avail > sizeof(buf) ? sizeof(buf) : avail, 0);
+            if (r <= 0) break;
+            int w = usb_serial_jtag_write_bytes(buf, r, 0);
+            if (w > 0) last_host = now;
+            avail = (size_t)r < avail ? avail - (size_t)r : 0;
+        }
+
+        /* 保护 */
+        if (!usb_serial_jtag_is_connected()) {
+            if (!unplug_since) unplug_since = now;
+            if (now - unplug_since > (int64_t)CT_PASSTHRU_UNPLUG_S * 1000000) esp_restart();
+        } else {
+            unplug_since = 0;
+        }
+        if (now - last_host > (int64_t)CT_PASSTHRU_IDLE_MIN * 60 * 1000000) esp_restart();
+
+        vTaskDelay(1);                     /* 让出 CPU，IDLE 喂看门狗 */
+    }
+}
+
 void gnss_diag_usb_window(uint32_t window_ms)
 {
     if (window_ms == 0) return;
@@ -796,7 +896,7 @@ void gnss_diag_usb_window(uint32_t window_ms)
     s_usb_dead = false;
     uwf("\r\n===== GNSS 诊断导出（USB）=====\r\n");
     print_info(false);
-    uwf("%lu 秒内输入：info / dump（打印 CSV）/ erase（清空记录）/ go（继续启动）\r\nCT-DIAG> ",
+    uwf("%lu 秒内输入：info / dump（打印 CSV）/ erase（清空记录）/ gnss（GNSS 透传）/ go（继续启动）\r\nCT-DIAG> ",
         (unsigned long)(window_ms / 1000));
 
     char line[32];
@@ -821,11 +921,13 @@ void gnss_diag_usb_window(uint32_t window_ms)
                     esp_partition_erase_range(part(), 0, part()->size);
                     uw("已清空\r\n");
                 }
+            } else if (strcmp(line, "gnss") == 0) {
+                gnss_passthrough();          /* 不返回：复位或保护触发重启 */
             } else if (strcmp(line, "go") == 0) {
                 done = true;
                 break;
             } else {
-                uw("命令：info / dump / erase / go\r\n");
+                uw("命令：info / dump / erase / gnss / go\r\n");
             }
             t0 = xTaskGetTickCount();     /* 有人在操作，窗口重新计时 */
             uw("CT-DIAG> ");

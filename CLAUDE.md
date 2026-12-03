@@ -52,6 +52,11 @@ ESP32-S3 牛羊项圈：GNSS 定位 + LTE 上报 + 电子围栏高压块。
 - **0.5.1-p1（同日）**：上板发现 EG800 一条 `AT+QMTSUB` 放 6 个 topic 直接回 ERROR，整轮下行都收不到。
   `mqtt_subscribe_collect()` 改成按 `MQTT_SUB_MAX_PER_CMD`（4）分批订阅，每批等自己的 SUBACK，最后统一等一次 retained。
   另外 `AT+QMTCONN` 的日志不再打出 MQTT 用户名 / 密码。
+- **0.5.3-p1（12-03）**：GNSS 透传。CT-DIAG USB 窗口里输入 `gnss` → P2 USB 和 LC760Z UART2 双向原样转发（日志关闭、EG800 断电、不睡眠、CONN_LED 常亮）。
+  复位退出；USB 拔掉 5 s 或 30 min 无收发自动重启。电脑端 `tools/gnss_console.py`（读模组设置、实时看、发命令、星座对比实验），也可以用移远 QGNSS。
+  出货时 `CT_GNSS_DIAG=0` 连同诊断一起去掉。
+- **0.5.4-p1（12-03 晚）**：透传里电脑发 `ESC ESC "CTRST" CR` → 固件给 RESET_N 120 ms 脉冲。`gnss_console.py --exp` 默认用
+  「CFG-SLEEP Backup → 等 --gap 秒 → RESET 唤醒」做每次唤醒，和项圈平时一样（`--wake hot` 改回软件热启动）。
 - **0.5.2-p1（同日）**：换了围栏后，用本轮联网前刚拿到的定位（≤ 2 min）马上按新围栏重判（`ct_proto.c` 的 `rejudge_with_fix`），
   结果带在同一轮 telemetry 里。以前这个定位被作废，要等下一次心跳才判断（最慢约 2 个心跳周期 → 现在约 1 个）。
 - **上板要验证**：
