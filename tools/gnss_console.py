@@ -30,12 +30,14 @@ to leave; unplugging USB for 5 s also restarts it.
 3. Experiment (--exp A B ...): the collar's real problem is the error during the
    first minutes after a wake-up. First --ref-min minutes of continuous tracking
    give the reference position (median of the last 5 minutes). Then for each
-   setup in turn: set it, put the module in Backup for --gap s, wake it with a
+   setup in turn: set it, let the module run --settle s with it (new systems get
+   their ephemeris; the setting is kept through Backup), put it in Backup for --gap s, wake it with a
    RESET_N pulse (exactly like the collar; --wake hot = software hot start
    instead), record --obs s; repeat --cycles times, setups interleaved so time of
    day hits all of them equally.
    Summary: error at 5/10/30/60/120/300 s per setup.
-   Defaults (2 setups): 15 + 5 x 2 x (1 + 5) = 75 min.
+   Also per setup: satellites used per system 3-30 s after wake, and when SBAS kicked in.
+   Defaults (2 setups): 15 + 5 x 2 x (1.5 + 1 + 5) = 90 min.
 
 Everything (each NMEA line / binary frame with a PC timestamp, and the commands)
 goes to gnss_<time>.log. Send me that file.
@@ -59,6 +61,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from diag_dump import try_open, reset, wait_prompt  # noqa: E402  (same folder)
 
 SYS_BITS = {"gps": 1 << 0, "glo": 1 << 1, "bds": (1 << 2) | (1 << 14), "gal": 1 << 4, "qzss": 1 << 5, "sbas": 1 << 6}
+GSA_SYS = {"1": "GPS", "2": "GLO", "3": "GAL", "4": "BDS", "5": "QZSS"}   # NMEA 4.11 system id in GSA
 TALKER = {"GP": "GPS", "GL": "GLO", "GA": "GAL", "GB": "BDS", "BD": "BDS", "GQ": "QZSS", "QZ": "QZSS"}
 M_PER_DEG = 111320.0
 
@@ -424,7 +427,7 @@ def live(L: Link):
 
 
 # ---------------------------------------------------------------- experiment
-def experiment(L: Link, setups, ref_min, cycles, obs, wake="backup", gap=60):
+def experiment(L: Link, setups, ref_min, cycles, obs, wake="backup", gap=60, settle=90):
     masks = [mask_of(x) for x in setups]
 
     def record(seconds, t0=None):
@@ -440,14 +443,19 @@ def experiment(L: Link, setups, ref_min, cycles, obs, wake="backup", gap=60):
         with L.lock:
             L.collect = False
             rows = [(t - t0, f) for t, f in L.lines]
-        fixes = []
+        fixes = []          # (t, lat, lng, fixq, {system: used})
+        used = {}
         for t, f in rows:
             if t < 0:                       # before the wake-up (old, converged fixes)
                 continue
-            if f[0][2:] == "GGA" and len(f) > 9 and f[6] and int(f[6]) > 0:
-                la, ln = ddmm(f[2], f[3]), ddmm(f[4], f[5])
-                if la is not None:
-                    fixes.append((t, la, ln))
+            if f[0] == "GNGSA" and len(f) > 15:
+                used[GSA_SYS.get(f[-1], f[-1])] = sum(1 for x in f[3:15] if x)
+            if f[0][2:] == "GGA" and len(f) > 9:
+                if f[6] and int(f[6]) > 0:
+                    la, ln = ddmm(f[2], f[3]), ddmm(f[4], f[5])
+                    if la is not None:
+                        fixes.append((t, la, ln, int(f[6]), dict(used)))
+                used = {}
         return fixes
 
     print(f"\n>>> reference: {ref_min} min continuous tracking with {mask_str(masks[0])}")
@@ -465,9 +473,18 @@ def experiment(L: Link, setups, ref_min, cycles, obs, wake="backup", gap=60):
     res = {i: {m: [] for m in marks} for i in range(len(masks))}
     ttff = {i: [] for i in range(len(masks))}
     lost = 0
+    used_early = {i: [] for i in range(len(masks))}     # per wake: mean used per system, 3-30 s
+    sbas_t = {i: [] for i in range(len(masks))}
     for c in range(cycles):
         for i, m in enumerate(masks):
+            # 1) switch to this setup while the module is running, and let it run `settle` s:
+            #    newly enabled systems get acquired and their ephemeris decoded, and the setting
+            #    is what the module goes to sleep with (a change sent right before Backup is not kept)
             ns = set_navsat(L, m)
+            print(f">>> {datetime.now():%H:%M:%S} cycle {c + 1}/{cycles}  setup {i + 1}: {mask_str(m)}  navsat={ns}, running {settle:.0f} s ...")
+            t_set = time.time()
+            while time.time() - t_set < settle and not L.stop:
+                time.sleep(0.5)
             # start collecting before the wake so the first seconds are not lost
             with L.lock:
                 L.lines = []
@@ -475,7 +492,6 @@ def experiment(L: Link, setups, ref_min, cycles, obs, wake="backup", gap=60):
             if wake == "backup":
                 how = backup_cycle(L, gap)
                 t_wake = L.t_line if L.t_line else time.time()
-                # does the module keep the constellation setting through Backup? check, fix if not
                 L.send(binmsg(0x06, 0x0C))
                 p = L.wait_bin(0x06, 0x0C)
                 now_m = struct.unpack("<I", p[:4])[0] if isinstance(p, bytes) and len(p) >= 4 else None
@@ -486,23 +502,32 @@ def experiment(L: Link, setups, ref_min, cycles, obs, wake="backup", gap=60):
             else:
                 t_wake = time.time()
                 how = f"hot={restart(L, 'hot')}"
-            print(f">>> {datetime.now():%H:%M:%S} cycle {c + 1}/{cycles}  setup {i + 1}: {mask_str(m)}  navsat={ns}  {how}")
+            print(f"    {how}")
             L.w(f"RUN cycle={c + 1} setup={i + 1} mask=0x{m:X} wake={wake} {how}")
-            fx = record(obs, t_wake)
+            fx = record(obs + 5, t_wake)            # +5 s so the 300 s mark has a fix
+            this = {}
             if fx:
                 ttff[i].append(fx[0][0])
+                sb = [p[0] for p in fx if p[3] == 2]
+                sbas_t[i].append(sb[0] if sb else None)
+                early = [p[4] for p in fx if 3 <= p[0] < 30]
+                if early:
+                    systems = sorted({k for e in early for k in e})
+                    used_early[i].append({k: st.mean(e.get(k, 0) for e in early) for k in systems})
             for mk in marks:
                 if mk > obs:
                     continue
                 pts = [p for p in fx if p[0] >= mk]
                 if pts:
                     p = pts[0]
-                    res[i][mk].append(math.hypot((p[2] - rn) * ml, (p[1] - rl) * M_PER_DEG))
-            got = ", ".join(f"{mk}s {res[i][mk][-1]:.1f}m" for mk in marks if mk <= obs and res[i][mk])
-            print(f"    {got}")
+                    this[mk] = math.hypot((p[2] - rn) * ml, (p[1] - rl) * M_PER_DEG)
+                    res[i][mk].append(this[mk])
+            got = ", ".join(f"{mk}s {v:.1f}m" for mk, v in this.items())
+            ue = used_early[i][-1] if fx and used_early[i] else {}
+            print(f"    {got}  | used 3-30 s: {' '.join(f'{k}{v:.1f}' for k, v in ue.items())}")
 
     if lost:
-        print(f"\n>>> note: the constellation setting was lost {lost} times in Backup (re-set right after wake)")
+        print(f"\n>>> note: the setting was not what we set before Backup {lost} times (re-set right after wake)")
     print("\n===== summary: error vs reference (median / max, metres) =====")
     for i, m in enumerate(masks):
         print(f"setup {i + 1}: {mask_str(m)}   first fix median {st.median(ttff[i]):.1f} s" if ttff[i] else f"setup {i + 1}: no fixes")
@@ -510,6 +535,13 @@ def experiment(L: Link, setups, ref_min, cycles, obs, wake="backup", gap=60):
             v = res[i][mk]
             if v:
                 print(f"    {mk:4d} s : {st.median(v):6.1f} / {max(v):6.1f}   (n={len(v)})")
+        if used_early[i]:
+            systems = sorted({k for d in used_early[i] for k in d})
+            print("    satellites used 3-30 s after wake (mean): "
+                  + " ".join(f"{k} {st.mean(d.get(k, 0) for d in used_early[i]):.1f}" for k in systems))
+        sb = [x for x in sbas_t[i] if x is not None]
+        print(f"    SBAS (fix quality 2) reached in {len(sb)}/{len(sbas_t[i])} wakes"
+              + (f", median {st.median(sb):.0f} s after wake" if sb else ""))
     print("\nSend me the log file.")
 
 
@@ -525,6 +557,8 @@ def main():
     ap.add_argument("--wake", choices=["backup", "hot"], default="backup",
                     help="backup = CFG-SLEEP Backup + RESET_N (like the collar, default); hot = software hot start")
     ap.add_argument("--gap", type=float, default=60, help="seconds in Backup before each wake")
+    ap.add_argument("--settle", type=float, default=90,
+                    help="seconds the module runs with the new setup before going to Backup")
     a = ap.parse_args()
 
     if a.exp:
@@ -572,7 +606,7 @@ def main():
 
     try:
         if a.exp:
-            experiment(L, a.exp, a.ref_min, a.cycles, a.obs, a.wake, a.gap)
+            experiment(L, a.exp, a.ref_min, a.cycles, a.obs, a.wake, a.gap, a.settle)
         else:
             live(L)
     except KeyboardInterrupt:

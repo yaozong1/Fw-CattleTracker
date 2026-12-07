@@ -28,6 +28,11 @@ struct cJSON;
  * 调用时必须持有模组总线锁、EG800 是开着的（刚上报完）。 */
 void gnss_diag_run(uint32_t ver, uint16_t minutes);
 
+/* 星座对比实验（diag 下行 mode = "exp"）：调用条件和 gnss_diag_run 一样。
+ * 用同一个 Flash 分区（会覆盖上一次诊断的记录），汇总也走 status.diag（mode = "exp"）。 */
+#include "ct_config.h"
+void gnss_exp_run(const ct_diag_req_t *req);
+
 /* status 里加 "diag" 对象：诊断进行中，或者 Flash 里最近一次诊断的汇总。没做过就不加 */
 void gnss_diag_add_status(struct cJSON *status);
 

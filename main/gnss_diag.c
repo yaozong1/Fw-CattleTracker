@@ -548,6 +548,375 @@ void gnss_diag_run(uint32_t ver, uint16_t minutes)
     ESP_LOGW(TAG, "===== GNSS 诊断 v%lu 结束，回到正常循环 =====", (unsigned long)ver);
 }
 
+/* ======================= 星座对比实验（2026-12-04） =======================
+ * diag 下行 {"mode":"exp","setups":["A","B"],"cycles":5}。和电脑上 gnss_console.py --exp 做的事一样，
+ * 但项圈自己跑，结果写 Flash + status 汇总，不用接电脑：
+ *   参考：配置 1 连续跟踪 CT_EXP_REF_S，取最后 5 分钟中位位置
+ *   每轮对每个配置：切换 → 运行 CT_EXP_SETTLE_S（新开的系统解出星历，设置也落实）
+ *                   → Backup gap_s（默认 CT_EXP_GAP_S，下行可改）→ RESET 唤醒（和平时一样）→ 记录 CT_EXP_OBS_S
+ *   每次切换都 CFG-CFG 存进模组 Flash（只改不存，Backup + RESET 醒来会变回去）
+ *   结束：恢复成 CT_GNSS_NAVSAT_DEF 并保存，EG800 开机发 status
+ * Flash 布局沿用诊断分区，头 / 汇总用不同的 magic；记录类型 3 = 一次唤醒的开始，4 = 历元。
+ * ============================================================================ */
+
+#define EXP_HDR_MAGIC  0x58445443u   /* "CTDX" */
+#define EXP_SUM_MAGIC  0x53585443u   /* "CTXS" */
+#define REC_XRUN       3
+#define REC_XEPOCH     4
+#define EXP_MARKS      6
+#define EXP_MAX_WAKES  (3 * CT_EXP_CYCLES_MAX)
+static const char *end_str(uint8_t e);
+static const uint16_t k_marks[EXP_MARKS] = { 5, 10, 30, 60, 120, 300 };
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint16_t fmt;
+    uint16_t est_min;         /* 预计总时长（分钟） */
+    uint32_t ver;
+    uint32_t boot;
+    int64_t  start_utc;
+    uint8_t  n_setups;
+    uint8_t  cycles;
+    char     setups[4];
+    uint32_t masks[3];
+    uint32_t orig_mask;       /* 实验前模组的设置（0 = 没读到） */
+    uint16_t ref_s, settle_s, gap_s, obs_s;
+    char     fw[16];
+    char     id[24];
+} exp_hdr_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t  type;            /* REC_XRUN */
+    uint8_t  cycle;           /* 1 起 */
+    uint8_t  setup;           /* 0 起 */
+    uint8_t  mask_ok;         /* 醒来时模组的设置就是要测的配置 */
+    uint32_t mask_after_wake;
+    uint32_t t_rel;           /* 距实验开始的秒数 */
+} exp_run_t;                  /* 12 B */
+
+typedef struct __attribute__((packed)) {
+    uint8_t  type;            /* REC_XEPOCH */
+    uint8_t  fixq;
+    uint8_t  sats;
+    uint8_t  phase;           /* 0 参考  1 唤醒后 */
+    uint16_t t_s;             /* 参考：距参考开始；唤醒后：距 RESET */
+    uint16_t hdop_c;
+    int32_t  lat_e7;
+    int32_t  lon_e7;
+    uint16_t epe_h_d;
+    uint8_t  used[4];         /* 参与解算的卫星数：GPS Galileo 北斗 QZSS */
+} exp_epoch_t;                /* 24 B */
+
+typedef struct __attribute__((packed)) {
+    uint8_t  setup;
+    uint8_t  cycle;
+    uint8_t  mask_ok;
+    uint8_t  _r;
+    uint16_t ttff_ds;         /* × 10 s，0xFFFF = 没定到 */
+    uint16_t sbas_s;          /* 第一次 fixq = 2 的秒数，0xFFFF = 没进 */
+    uint16_t err_dm[EXP_MARKS];   /* 各时刻离参考位置（× 10 m），0xFFFF = 那时没定位 */
+    uint8_t  used_d[4];       /* 唤醒后 3–30 s 平均用星数 × 10：GPS Galileo 北斗 QZSS */
+} exp_wake_t;                 /* 24 B */
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint8_t  end;             /* END_* */
+    uint8_t  n_wakes;
+    uint16_t dur_s;
+    int32_t  ref_lat_e7, ref_lon_e7;
+    uint16_t ref_n;
+    uint16_t ref_cep50_dm;
+    uint32_t n_epoch;
+    uint32_t bytes;
+    uint8_t  ref_used_d[4];   /* 参考阶段平均用星数 × 10 */
+    exp_wake_t w[EXP_MAX_WAKES];
+} exp_sum_t;
+
+_Static_assert(OFF_SUM + sizeof(exp_sum_t) <= OFF_REC, "exp_sum_t too big");
+
+static exp_sum_t s_xsum;
+static bool      s_x_active;
+static ct_diag_req_t s_x_req;
+static uint32_t  s_x_masks[3];
+
+static uint32_t exp_mask_of(char c)
+{
+    switch (c) {
+        case 'A': return 0x4075;
+        case 'B': return 0x4065;
+        case 'C': return 0x4055;
+        case 'D': return 0x4045;
+        default:  return 0x4075;
+    }
+}
+
+/* 当前逐星表里各系统参与解算的颗数（GPS、Galileo、北斗、QZSS） */
+static void used_per_sys(uint8_t out[4])
+{
+    static gnss_sat_t sats[GNSS_MAX_SATS];
+    uint32_t seq = 0;
+    int n = gnss_get_sats(sats, GNSS_MAX_SATS, &seq);
+    memset(out, 0, 4);
+    for (int i = 0; i < n; ++i) {
+        if (!sats[i].used) continue;
+        switch (sats[i].sys) {
+            case 1: out[0]++; break;
+            case 3: out[1]++; break;
+            case 4: out[2]++; break;
+            case 5: out[3]++; break;
+            default: break;
+        }
+    }
+}
+
+typedef struct {
+    /* 唤醒后的统计（phase 1） */
+    exp_wake_t *w;
+    uint32_t used_sum[4];
+    uint32_t used_n;
+    bool     mark_done[EXP_MARKS];
+} exp_acc_t;
+
+/* 记录 secs 秒（从 t0 算）。phase 0 = 参考（收集参考窗口），1 = 唤醒后（算 acc）。
+ * 返回 false = 电池低 / Flash 满，要中止 */
+static bool exp_collect(uint32_t secs, uint8_t phase, TickType_t t0, exp_acc_t *acc, uint32_t *last_seq)
+{
+    const uint32_t win_beg = secs > 300 ? secs - 300 : 0;
+    uint32_t next_bat_ms = 60000;
+    while (!s_full) {
+        uint32_t t_ms = (uint32_t)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS);
+        if (t_ms >= secs * 1000U) break;
+        uint16_t t_s = (uint16_t)(t_ms / 1000U);
+
+        gnss_gga_epoch_t e;
+        if (gnss_get_gga_epoch(&e) && e.seq != *last_seq) {
+            *last_seq = e.seq;
+            exp_epoch_t r = {0};
+            r.type    = REC_XEPOCH;
+            r.fixq    = (uint8_t)e.fixq;
+            r.sats    = (uint8_t)e.sats;
+            r.phase   = phase;
+            r.t_s     = t_s;
+            r.hdop_c  = (uint16_t)fminf(e.hdop * 100.0f + 0.5f, 65535.0f);
+            r.lat_e7  = (int32_t)lround(e.lat_deg * 1e7);
+            r.lon_e7  = (int32_t)lround(e.lon_deg * 1e7);
+            r.epe_h_d = epe16(e.epe_h);
+            used_per_sys(r.used);
+            rec_add(&r, sizeof(r));
+            s_xsum.n_epoch++;
+
+            bool pos = e.has_pos && e.fixq > 0;
+            if (phase == 0 && pos && t_s >= win_beg && s_win_n < WIN_MAX) {
+                s_win_lat[s_win_n] = r.lat_e7;
+                s_win_lon[s_win_n] = r.lon_e7;
+                s_win_n++;
+                for (int k = 0; k < 4; ++k) acc->used_sum[k] += r.used[k];
+                acc->used_n++;
+            }
+            if (phase == 1 && pos) {
+                exp_wake_t *w = acc->w;
+                if (w->ttff_ds == 0xFFFF) w->ttff_ds = (uint16_t)(t_ms / 100U);
+                if (w->sbas_s == 0xFFFF && e.fixq == 2) w->sbas_s = t_s;
+                for (int k = 0; k < EXP_MARKS; ++k) {
+                    if (!acc->mark_done[k] && t_s >= k_marks[k]) {
+                        acc->mark_done[k] = true;
+                        w->err_dm[k] = dm16(dist_m(r.lat_e7, r.lon_e7, s_xsum.ref_lat_e7, s_xsum.ref_lon_e7));
+                    }
+                }
+                if (t_s >= 3 && t_s < 30) {
+                    for (int k = 0; k < 4; ++k) acc->used_sum[k] += r.used[k];
+                    acc->used_n++;
+                }
+            }
+        }
+        if (t_ms >= next_bat_ms) {
+            next_bat_ms += 60000;
+            float v = read_battery_voltage();
+            if (v > 0.5f && v < CT_DIAG_VBAT_MIN) {
+                ESP_LOGW(TAG, "电池 %.2f V < %.2f V，提前结束实验", v, (double)CT_DIAG_VBAT_MIN);
+                s_xsum.end = END_LOW_BAT;
+                return false;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (s_full) { s_xsum.end = END_FLASH_FULL; return false; }
+    return true;
+}
+
+static void exp_wait(uint32_t secs)
+{
+    TickType_t t0 = xTaskGetTickCount();
+    while ((xTaskGetTickCount() - t0) < pdMS_TO_TICKS(secs * 1000U)) vTaskDelay(pdMS_TO_TICKS(500));
+}
+
+/* 切换星座并存进模组 Flash：只改不存的话，Backup + RESET 醒来会变回去（12-04 天台实验 10 次全是这样） */
+static void exp_set_mask(uint32_t m)
+{
+    gnss_navsat_set_save(m);
+}
+
+void gnss_exp_run(const ct_diag_req_t *req)
+{
+    const uint16_t gap = req->gap_s ? req->gap_s : CT_EXP_GAP_S;
+    const uint32_t per_wake = CT_EXP_SETTLE_S + gap + CT_EXP_OBS_S + 5;
+    const uint32_t est_s = CT_EXP_REF_S + (uint32_t)req->cycles * req->n_setups * per_wake;
+    ESP_LOGW(TAG, "===== 星座对比实验 v%lu 开始：配置 %.*s，%u 轮，约 %lu 分钟 =====",
+             (unsigned long)req->ver, req->n_setups, req->setups, req->cycles, (unsigned long)(est_s / 60));
+    ct_diag_mark_started(req->ver);
+    if (!part()) {
+        ESP_LOGE(TAG, "找不到 Flash 分区 %s", DIAG_PART_LABEL);
+        ct_publish_status();
+        return;
+    }
+    s_x_req = *req;
+    for (int i = 0; i < req->n_setups; ++i) s_x_masks[i] = exp_mask_of(req->setups[i]);
+    s_x_active = true;
+    s_active   = false;
+    ct_publish_status();
+
+    s_modem_on = false;
+    modem_power_down_full();
+
+    esp_partition_erase_range(part(), 0, part()->size);
+    memset(&s_xsum, 0, sizeof(s_xsum));
+    s_win_n = 0;
+    s_pg_len = 0;
+    s_off = OFF_REC;
+    s_full = false;
+    const TickType_t t_start = xTaskGetTickCount();
+
+    /* ---- GNSS 唤醒，读实验前的设置，切到配置 1 ---- */
+    gnss_enable(true);
+    gnss_reset_release();
+    gnss_wake_from_standby2();
+    gnss_send_nmea_cs("PQTMCFGMSGRATE,W,GSV,1");      /* 用星数要靠 GSV + GSA */
+    uint32_t orig = 0;
+    if (!gnss_navsat_get_retry(&orig, 3)) ESP_LOGW(TAG, "读不到模组的星座设置（重试 3 次）");
+
+    exp_hdr_t h = {0};
+    h.magic = EXP_HDR_MAGIC;
+    h.fmt = 1;
+    h.est_min = (uint16_t)(est_s / 60);
+    h.ver = req->ver;
+    h.boot = devid_boot_count();
+    h.start_utc = (int64_t)ct_time_now(NULL);
+    h.n_setups = req->n_setups;
+    h.cycles = req->cycles;
+    memcpy(h.setups, req->setups, sizeof(h.setups));
+    memcpy(h.masks, s_x_masks, sizeof(h.masks));
+    h.orig_mask = orig;
+    h.ref_s = CT_EXP_REF_S; h.settle_s = CT_EXP_SETTLE_S; h.gap_s = gap; h.obs_s = CT_EXP_OBS_S;
+    snprintf(h.fw, sizeof(h.fw), "%s", CT_FW_VERSION);
+    snprintf(h.id, sizeof(h.id), "%s", devid_get());
+    esp_partition_write(part(), OFF_HDR, &h, sizeof(h));
+
+    exp_set_mask(s_x_masks[0]);
+    uint32_t last_seq = 0;
+    bool ok = true;
+
+    /* ---- 参考 ---- */
+    ESP_LOGW(TAG, "参考：配置 %c 连续跟踪 %d s", req->setups[0], CT_EXP_REF_S);
+    exp_acc_t acc = {0};
+    ok = exp_collect(CT_EXP_REF_S, 0, xTaskGetTickCount(), &acc, &last_seq);
+    if (s_win_n > 0) {
+        static int32_t tmp[WIN_MAX];
+        static float   dd[WIN_MAX];
+        memcpy(tmp, s_win_lat, s_win_n * sizeof(int32_t));
+        qsort(tmp, s_win_n, sizeof(int32_t), cmp_i32);
+        s_xsum.ref_lat_e7 = tmp[s_win_n / 2];
+        memcpy(tmp, s_win_lon, s_win_n * sizeof(int32_t));
+        qsort(tmp, s_win_n, sizeof(int32_t), cmp_i32);
+        s_xsum.ref_lon_e7 = tmp[s_win_n / 2];
+        for (int i = 0; i < s_win_n; ++i) {
+            dd[i] = (float)dist_m(s_win_lat[i], s_win_lon[i], s_xsum.ref_lat_e7, s_xsum.ref_lon_e7);
+        }
+        qsort(dd, s_win_n, sizeof(float), cmp_f);
+        s_xsum.ref_cep50_dm = dm16(dd[s_win_n / 2]);
+        for (int k = 0; k < 4; ++k) {
+            s_xsum.ref_used_d[k] = acc.used_n ? (uint8_t)fminf(acc.used_sum[k] * 10.0f / acc.used_n + 0.5f, 255.0f) : 0;
+        }
+    }
+    s_xsum.ref_n = (uint16_t)s_win_n;
+    if (ok && s_win_n < 60) {
+        ESP_LOGE(TAG, "参考阶段只有 %d 个定位点：天线没对着天空？中止", s_win_n);
+        s_xsum.end = END_NO_GNSS;
+        ok = false;
+    }
+    if (ok) {
+        ESP_LOGW(TAG, "参考位置 %.7f, %.7f（%d 点，CEP50 %.1f m）",
+                 s_xsum.ref_lat_e7 / 1e7, s_xsum.ref_lon_e7 / 1e7, s_win_n, s_xsum.ref_cep50_dm / 10.0);
+    }
+
+    /* ---- 轮流测 ---- */
+    for (int c = 0; ok && c < req->cycles; ++c) {
+        for (int i = 0; ok && i < req->n_setups; ++i) {
+            uint32_t m = s_x_masks[i];
+            ESP_LOGW(TAG, "第 %d/%u 轮  配置 %c（0x%04lX）：运行 %d s → Backup %d s → 唤醒 → 记录 %d s",
+                     c + 1, req->cycles, req->setups[i], (unsigned long)m,
+                     CT_EXP_SETTLE_S, gap, CT_EXP_OBS_S);
+            exp_set_mask(m);
+            exp_wait(CT_EXP_SETTLE_S);
+            gnss_enter_standby2();
+            exp_wait(gap);
+
+            exp_wake_t *w = &s_xsum.w[s_xsum.n_wakes];
+            memset(w, 0, sizeof(*w));
+            w->setup = (uint8_t)i;
+            w->cycle = (uint8_t)(c + 1);
+            w->ttff_ds = w->sbas_s = 0xFFFF;
+            for (int k = 0; k < EXP_MARKS; ++k) w->err_dm[k] = 0xFFFF;
+
+            TickType_t t0 = xTaskGetTickCount();      /* = RESET 的时刻 */
+            gnss_wake_from_standby2();
+            gnss_reset_state_for_ttff();
+            uint32_t now_m = 0;
+            bool got = gnss_navsat_get_retry(&now_m, 3);
+            w->mask_ok = got && now_m == m;
+            if (!w->mask_ok) {
+                ESP_LOGW(TAG, "醒来时设置是 0x%04lX，不是 0x%04lX：补设（这一次照样记，汇总里标出）",
+                         (unsigned long)now_m, (unsigned long)m);
+                exp_set_mask(m);
+            }
+            gnss_send_nmea_cs("PQTMCFGMSGRATE,W,GSV,1");
+            exp_run_t rr = { .type = REC_XRUN, .cycle = (uint8_t)(c + 1), .setup = (uint8_t)i,
+                             .mask_ok = w->mask_ok, .mask_after_wake = now_m,
+                             .t_rel = (uint32_t)((xTaskGetTickCount() - t_start) * portTICK_PERIOD_MS / 1000U) };
+            rec_add(&rr, sizeof(rr));
+
+            exp_acc_t a = { .w = w };
+            ok = exp_collect(CT_EXP_OBS_S + 5, 1, t0, &a, &last_seq);
+            for (int k = 0; k < 4; ++k) {
+                w->used_d[k] = a.used_n ? (uint8_t)fminf(a.used_sum[k] * 10.0f / a.used_n + 0.5f, 255.0f) : 0;
+            }
+            s_xsum.n_wakes++;
+            ESP_LOGW(TAG, "  首次定位 %.1f s，SBAS %s，5 s %.1f m / 60 s %.1f m / 300 s %.1f m，3–30 s 用星 G%.1f E%.1f B%.1f J%.1f",
+                     w->ttff_ds == 0xFFFF ? -1.0 : w->ttff_ds / 10.0,
+                     w->sbas_s == 0xFFFF ? "没进" : "进了",
+                     w->err_dm[0] == 0xFFFF ? -1.0 : w->err_dm[0] / 10.0,
+                     w->err_dm[3] == 0xFFFF ? -1.0 : w->err_dm[3] / 10.0,
+                     w->err_dm[5] == 0xFFFF ? -1.0 : w->err_dm[5] / 10.0,
+                     w->used_d[0] / 10.0, w->used_d[1] / 10.0, w->used_d[2] / 10.0, w->used_d[3] / 10.0);
+        }
+    }
+
+    /* ---- 收尾 ---- */
+    rec_flush();
+    ESP_LOGW(TAG, "恢复星座设置 0x%04X 并保存（实验前是 0x%04lX）", CT_GNSS_NAVSAT_DEF, (unsigned long)orig);
+    exp_set_mask(CT_GNSS_NAVSAT_DEF);
+    s_xsum.magic = EXP_SUM_MAGIC;
+    s_xsum.dur_s = (uint16_t)((xTaskGetTickCount() - t_start) * portTICK_PERIOD_MS / 1000U);
+    s_xsum.bytes = s_off - OFF_REC;
+    esp_partition_write(part(), OFF_SUM, &s_xsum, sizeof(s_xsum));
+    ESP_LOGW(TAG, "===== 星座对比实验 v%lu 结束：%u 次唤醒，%lu 条历元，%s =====",
+             (unsigned long)req->ver, s_xsum.n_wakes, (unsigned long)s_xsum.n_epoch, end_str(s_xsum.end));
+
+    s_x_active = false;
+    if (!modem_is_powered()) modem_power_cycle();
+    if (!mqtt_init_network()) ESP_LOGW(TAG, "EG800 注网失败，汇总下次上报再发");
+    ct_publish_status();
+}
+
 /* ======================= status ======================= */
 
 static bool read_hdr_sum(diag_hdr_t *h, diag_sum_t *s, bool *has_sum)
@@ -575,6 +944,105 @@ static const char *end_str(uint8_t e)
     }
 }
 
+
+/* ---- 星座对比实验的 status / 导出 ---- */
+
+static bool read_exp(exp_hdr_t *h, bool *has_sum)
+{
+    if (!part()) return false;
+    if (esp_partition_read(part(), OFF_HDR, h, sizeof(*h)) != ESP_OK || h->magic != EXP_HDR_MAGIC) return false;
+    *has_sum = esp_partition_read(part(), OFF_SUM, &s_xsum, sizeof(s_xsum)) == ESP_OK && s_xsum.magic == EXP_SUM_MAGIC;
+    return true;
+}
+
+static int cmp_u16(const void *a, const void *b)
+{
+    uint16_t x = *(const uint16_t *)a, y = *(const uint16_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* 取第 setup 个配置所有唤醒里 get(w) 的有效值（!= 0xFFFF），排好序，返回个数 */
+static int exp_vals(int setup, int which, uint16_t *out)
+{
+    int n = 0;
+    for (int i = 0; i < s_xsum.n_wakes && i < EXP_MAX_WAKES; ++i) {
+        const exp_wake_t *w = &s_xsum.w[i];
+        if (w->setup != setup) continue;
+        uint16_t v = which < EXP_MARKS ? w->err_dm[which] : which == EXP_MARKS ? w->ttff_ds : w->sbas_s;
+        if (v != 0xFFFF) out[n++] = v;
+    }
+    qsort(out, n, sizeof(uint16_t), cmp_u16);
+    return n;
+}
+
+static void exp_add_status(cJSON *d, const exp_hdr_t *h, bool has_sum)
+{
+    cJSON_AddStringToObject(d, "mode", "exp");
+    cJSON_AddStringToObject(d, "state", has_sum ? "done" : "incomplete");
+    cJSON_AddNumberToObject(d, "ver", h->ver);
+    cJSON_AddNumberToObject(d, "min", h->est_min);
+    cJSON_AddNumberToObject(d, "cycles", h->cycles);
+    cJSON_AddNumberToObject(d, "gap_s", h->gap_s);
+    if (h->start_utc > 0) cJSON_AddNumberToObject(d, "start", (double)h->start_utc);
+    if (!has_sum) return;
+    cJSON_AddStringToObject(d, "end", end_str(s_xsum.end));
+    cJSON_AddNumberToObject(d, "dur_s", s_xsum.dur_s);
+    cJSON_AddNumberToObject(d, "n_wakes", s_xsum.n_wakes);
+    cJSON_AddNumberToObject(d, "ref_n", s_xsum.ref_n);
+    add_m(d, "cep50_m", s_xsum.ref_cep50_dm);
+    if (s_xsum.ref_n) {
+        cJSON_AddNumberToObject(d, "ref_lat", round(s_xsum.ref_lat_e7 / 10.0) / 1e6);
+        cJSON_AddNumberToObject(d, "ref_lng", round(s_xsum.ref_lon_e7 / 10.0) / 1e6);
+    }
+    cJSON *mk = cJSON_AddArrayToObject(d, "marks");
+    for (int k = 0; k < EXP_MARKS; ++k) cJSON_AddItemToArray(mk, cJSON_CreateNumber(k_marks[k]));
+
+    cJSON *arr = cJSON_AddArrayToObject(d, "setups");
+    static uint16_t v[EXP_MAX_WAKES];
+    for (int i = 0; i < h->n_setups && i < 3; ++i) {
+        cJSON *o = cJSON_CreateObject();
+        char id[2] = { h->setups[i], 0 };
+        cJSON_AddStringToObject(o, "id", id);
+        cJSON_AddNumberToObject(o, "mask", h->masks[i]);
+        int n = 0, ok = 0;
+        uint32_t us[4] = {0};
+        for (int j = 0; j < s_xsum.n_wakes && j < EXP_MAX_WAKES; ++j) {
+            if (s_xsum.w[j].setup != i) continue;
+            n++;
+            ok += s_xsum.w[j].mask_ok;
+            for (int k = 0; k < 4; ++k) us[k] += s_xsum.w[j].used_d[k];
+        }
+        cJSON_AddNumberToObject(o, "n", n);
+        cJSON_AddNumberToObject(o, "mask_ok", ok);
+        /* err: 每个时刻 [中位, 最大, 有效次数]（米） */
+        cJSON *err = cJSON_AddArrayToObject(o, "err");
+        for (int k = 0; k < EXP_MARKS; ++k) {
+            int m = exp_vals(i, k, v);
+            cJSON *e = cJSON_CreateArray();
+            if (m) {
+                cJSON_AddItemToArray(e, cJSON_CreateNumber(v[m / 2] / 10.0));
+                cJSON_AddItemToArray(e, cJSON_CreateNumber(v[m - 1] / 10.0));
+            } else {
+                cJSON_AddItemToArray(e, cJSON_CreateNull());
+                cJSON_AddItemToArray(e, cJSON_CreateNull());
+            }
+            cJSON_AddItemToArray(e, cJSON_CreateNumber(m));
+            cJSON_AddItemToArray(err, e);
+        }
+        int m = exp_vals(i, EXP_MARKS, v);
+        if (m) cJSON_AddNumberToObject(o, "ttff_s", v[m / 2] / 10.0);
+        else   cJSON_AddNullToObject(o, "ttff_s");
+        m = exp_vals(i, EXP_MARKS + 1, v);
+        cJSON *sb = cJSON_AddArrayToObject(o, "sbas");                    /* [进了几次, 中位秒数] */
+        cJSON_AddItemToArray(sb, cJSON_CreateNumber(m));
+        cJSON_AddItemToArray(sb, m ? cJSON_CreateNumber(v[m / 2]) : cJSON_CreateNull());
+        cJSON *u = cJSON_AddObjectToObject(o, "used");                    /* 唤醒后 3–30 s 平均用星 */
+        static const char *nm[4] = { "gps", "gal", "bds", "qzss" };
+        for (int k = 0; k < 4; ++k) cJSON_AddNumberToObject(u, nm[k], n ? round(us[k] / (double)n) / 10.0 : 0);
+        cJSON_AddItemToArray(arr, o);
+    }
+}
+
 void gnss_diag_add_status(cJSON *o)
 {
     if (!part()) {
@@ -586,6 +1054,31 @@ void gnss_diag_add_status(cJSON *o)
             cJSON_AddStringToObject(d, "error", "no diaglog partition: reflash with partitions.csv");
         }
         return;
+    }
+    if (s_x_active) {
+        cJSON *d = cJSON_AddObjectToObject(o, "diag");
+        cJSON_AddStringToObject(d, "mode", "exp");
+        cJSON_AddStringToObject(d, "state", "running");
+        cJSON_AddNumberToObject(d, "ver", s_x_req.ver);
+        const uint16_t gap = s_x_req.gap_s ? s_x_req.gap_s : CT_EXP_GAP_S;
+        const uint32_t per_wake = CT_EXP_SETTLE_S + gap + CT_EXP_OBS_S + 5;
+        cJSON_AddNumberToObject(d, "min", (CT_EXP_REF_S + (uint32_t)s_x_req.cycles * s_x_req.n_setups * per_wake) / 60);
+        cJSON_AddNumberToObject(d, "gap_s", gap);
+        cJSON_AddNumberToObject(d, "cycles", s_x_req.cycles);
+        char st[4] = {0};
+        memcpy(st, s_x_req.setups, s_x_req.n_setups < 3 ? s_x_req.n_setups : 3);
+        cJSON_AddStringToObject(d, "plan", st);         /* 例 "AB"；结束后 setups 是逐配置的结果数组 */
+        time_t t = ct_time_now(NULL);
+        if (t > 0) cJSON_AddNumberToObject(d, "start", (double)t);
+        return;
+    }
+    {
+        exp_hdr_t xh;
+        bool xs = false;
+        if (read_exp(&xh, &xs)) {
+            exp_add_status(cJSON_AddObjectToObject(o, "diag"), &xh, xs);
+            return;
+        }
     }
     if (s_active) {
         cJSON *d = cJSON_AddObjectToObject(o, "diag");
@@ -723,6 +1216,27 @@ static void walk(bool emit, uint32_t *n_ep, uint32_t *n_sr, uint32_t *bytes)
                         d[i].az2 == 0xFF ? -1 : d[i].az2 * 2, d[i].cn0, d[i].used);
                 }
             }
+        } else if (type == REC_XRUN) {
+            exp_run_t r;
+            if (off + sizeof(r) > size) break;
+            esp_partition_read(part(), off, &r, sizeof(r));
+            off += sizeof(r);
+            ns++;
+            if (emit) uwf("R,%u,%u,%u,0x%04lX,%lu\r\n", r.cycle, r.setup, r.mask_ok,
+                          (unsigned long)r.mask_after_wake, (unsigned long)r.t_rel);
+        } else if (type == REC_XEPOCH) {
+            exp_epoch_t r;
+            if (off + sizeof(r) > size) break;
+            esp_partition_read(part(), off, &r, sizeof(r));
+            off += sizeof(r);
+            ne++;
+            if (emit) {
+                char eh[12] = "";
+                if (r.epe_h_d != 0xFFFF) snprintf(eh, sizeof(eh), "%.1f", r.epe_h_d / 10.0);
+                uwf("X,%u,%u,%u,%u,%.2f,%.7f,%.7f,%s,%u,%u,%u,%u\r\n", r.phase, r.t_s, r.fixq, r.sats,
+                    r.hdop_c / 100.0, r.lat_e7 / 1e7, r.lon_e7 / 1e7, eh,
+                    r.used[0], r.used[1], r.used[2], r.used[3]);
+            }
         } else {
             break;                       /* 0xFF = 到头 */
         }
@@ -733,9 +1247,46 @@ static void walk(bool emit, uint32_t *n_ep, uint32_t *n_sr, uint32_t *bytes)
     if (bytes) *bytes = off - OFF_REC;
 }
 
+static void print_exp_info(const char *p, const exp_hdr_t *h, bool has_sum)
+{
+    uint32_t ne = 0, nr = 0, by = 0;
+    walk(false, &ne, &nr, &by);
+    uwf("%s设备 %s  固件 %s  boot %lu  星座对比实验 v%lu  配置 %.*s  %u 轮  开始 UTC %lld\r\n", p, h->id, h->fw,
+        (unsigned long)h->boot, (unsigned long)h->ver, h->n_setups, h->setups, h->cycles, (long long)h->start_utc);
+    uwf("%s参考 %u s  切换后运行 %u s  Backup %u s  唤醒后记录 %u s  实验前设置 0x%04lX  记录 %lu 条历元 / %lu 次唤醒 / %lu B\r\n",
+        p, h->ref_s, h->settle_s, h->gap_s, h->obs_s, (unsigned long)h->orig_mask,
+        (unsigned long)ne, (unsigned long)nr, (unsigned long)by);
+    for (int i = 0; i < h->n_setups && i < 3; ++i) uwf("%s配置 %c = 0x%04lX\r\n", p, h->setups[i], (unsigned long)h->masks[i]);
+    if (!has_sum) { uwf("%s没有汇总：实验没正常结束（复位 / 掉电）\r\n", p); return; }
+    uwf("%s结束 %s  时长 %u s  参考 %u 点 CEP50 %.1f m  位置 %.7f, %.7f  参考阶段用星 G%.1f E%.1f B%.1f J%.1f\r\n", p,
+        end_str(s_xsum.end), s_xsum.dur_s, s_xsum.ref_n, s_xsum.ref_cep50_dm / 10.0,
+        s_xsum.ref_lat_e7 / 1e7, s_xsum.ref_lon_e7 / 1e7,
+        s_xsum.ref_used_d[0] / 10.0, s_xsum.ref_used_d[1] / 10.0, s_xsum.ref_used_d[2] / 10.0, s_xsum.ref_used_d[3] / 10.0);
+    uwf("%sW,cycle,setup,mask_ok,ttff_s,sbas_s,err5,err10,err30,err60,err120,err300,usedG,usedE,usedB,usedJ\r\n", p);
+    for (int i = 0; i < s_xsum.n_wakes && i < EXP_MAX_WAKES; ++i) {
+        const exp_wake_t *w = &s_xsum.w[i];
+        char b[160];
+        int n = snprintf(b, sizeof(b), "%sW,%u,%c,%u,", p, w->cycle, h->setups[w->setup < 3 ? w->setup : 0], w->mask_ok);
+        n += w->ttff_ds == 0xFFFF ? snprintf(b + n, sizeof(b) - n, ",") : snprintf(b + n, sizeof(b) - n, "%.1f,", w->ttff_ds / 10.0);
+        n += w->sbas_s == 0xFFFF ? snprintf(b + n, sizeof(b) - n, ",") : snprintf(b + n, sizeof(b) - n, "%u,", w->sbas_s);
+        for (int k = 0; k < EXP_MARKS; ++k) {
+            n += w->err_dm[k] == 0xFFFF ? snprintf(b + n, sizeof(b) - n, ",")
+                                        : snprintf(b + n, sizeof(b) - n, "%.1f,", w->err_dm[k] / 10.0);
+        }
+        snprintf(b + n, sizeof(b) - n, "%.1f,%.1f,%.1f,%.1f\r\n",
+                 w->used_d[0] / 10.0, w->used_d[1] / 10.0, w->used_d[2] / 10.0, w->used_d[3] / 10.0);
+        uw(b);
+    }
+}
+
 static void print_info(bool as_comment)
 {
     const char *p = as_comment ? "# " : "";
+    {
+        exp_hdr_t xh;
+        bool xs = false;
+        if (part() && read_exp(&xh, &xs)) { print_exp_info(p, &xh, xs); return; }
+    }
     diag_hdr_t h;
     diag_sum_t s;
     bool has_sum = false;
@@ -776,6 +1327,8 @@ static void do_dump(void)
     print_info(true);
     uw("# E,t_s,utc,fixq,sats,hdop,pdop,vdop,lat,lng,alt_m,spd_kmh,modem_on,rmc_a,good,epe_h,epe_v\r\n");
     uw("# S,t_s,sys,prn,elev,az,cn0,used\r\n");
+    uw("# R,cycle,setup_idx,mask_ok,mask_after_wake,t_rel_s          (星座对比实验：一次唤醒开始)\r\n");
+    uw("# X,phase,t_s,fixq,sats,hdop,lat,lng,epe_h,usedG,usedE,usedB,usedJ   (phase 0 参考 / 1 唤醒后，t_s 距 RESET)\r\n");
     walk(true, NULL, NULL, NULL);
     uw("# ===== CT GNSS DIAG END =====\r\n");
 }

@@ -22,6 +22,7 @@
 #include "ct_config.h"
 #include "gnss_diag.h"
 #include "fence_run.h"
+#include "gpio_module.h"
 
 static const char *TAG = "CT";
 
@@ -199,6 +200,7 @@ const char *ct_reason_str(ct_reason_t r)
         case CT_REASON_HEARTBEAT: return "heartbeat";
         case CT_REASON_MANUAL:    return "manual";
         case CT_REASON_FENCE:     return "fence";
+        case CT_REASON_ALARM:     return "alarm";
         default:                  return "none";
     }
 }
@@ -298,6 +300,8 @@ static char *build_telemetry(const ct_report_t *r, int rssi_dbm, uint32_t seq)
         if (r->fix.epe_h >= 0.0f) cJSON_AddNumberToObject(g, "epe", rnd(r->fix.epe_h, 10));     /* 模组自估水平误差（米） */
         if (r->fix.epe_v >= 0.0f) cJSON_AddNumberToObject(g, "epe_v", rnd(r->fix.epe_v, 10));
         if (r->ttff_s >= 0) cJSON_AddNumberToObject(g, "ttff_s", rnd(r->ttff_s, 10));
+        if (r->fix_s >= 0)  cJSON_AddNumberToObject(g, "fix_s", rnd(r->fix_s, 10));
+        if (r->ext)         cJSON_AddTrueToObject(g, "ext");
     } else {
         cJSON_AddNullToObject(o, "gps");
         if (r->gnss_tried) cJSON_AddTrueToObject(o, "fix_fail");
@@ -306,6 +310,11 @@ static char *build_telemetry(const ct_report_t *r, int rssi_dbm, uint32_t seq)
     cJSON *b = cJSON_AddObjectToObject(o, "bat");
     cJSON_AddNumberToObject(b, "mv", (int)(r->vbat * 1000.0f + 0.5f));
     cJSON_AddNumberToObject(b, "soc", estimate_soc_from_voltage(r->vbat));
+    int chg = chg_det_read();
+    if (chg >= 0) {
+        cJSON_AddBoolToObject(b, "chg", chg == 1);
+        ESP_LOGI(TAG, "充电检测：IO4 %s → %s", chg ? "低" : "高", chg ? "正在充电" : "没在充电");
+    }
 
     if (r->act_event) {
         cJSON *a = cJSON_AddObjectToObject(o, "act");
@@ -372,7 +381,7 @@ static void rejudge_with_fix(ct_report_t *r)
         return;
     }
     ESP_LOGW(TAG, "围栏换了：用本轮 %lu s 前的定位按新围栏重判", (unsigned long)age);
-    fence_eval_t fe = fence_run_eval(r->fix.lat_deg, r->fix.lon_deg);
+    fence_eval_t fe = fence_run_eval(r->fix.lat_deg, r->fix.lon_deg, r->fix_s);
     if (fe.step.entered_alarm || fe.step.left_alarm) r->reason = CT_REASON_FENCE;
 }
 

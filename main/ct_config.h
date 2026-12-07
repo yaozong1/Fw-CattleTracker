@@ -68,7 +68,16 @@ const ct_dl_err_t *ct_last_err(void);
  * 收到新版本的 diag 只是「挂起」，由周期任务在本轮上报之后取走执行。
  * 开始执行前调 ct_diag_mark_started() 把版本号存进 NVS：同一个版本以后再收到都忽略，
  * 诊断中途复位也不会再跑一遍。 */
-bool     ct_diag_pending(uint32_t *ver, uint16_t *minutes);
+typedef struct {
+    uint32_t ver;
+    uint16_t minutes;         /* mode 0：诊断时长 */
+    uint8_t  mode;            /* 0 = 普通诊断  1 = 星座对比实验 */
+    uint8_t  n_setups;        /* mode 1：要比较的配置个数 1–3 */
+    char     setups[4];       /* mode 1：'A'–'D'（见 CT_EXP_SETUPS） */
+    uint8_t  cycles;          /* mode 1：轮数 */
+    uint16_t gap_s;           /* mode 1：每次 Backup 睡多久（0.5.6，默认 CT_EXP_GAP_S） */
+} ct_diag_req_t;
+bool     ct_diag_pending(ct_diag_req_t *req);
 void     ct_diag_mark_started(uint32_t ver);
 uint32_t ct_diag_ver(void);           /* 最近一次开始执行的版本，0 = 没做过 */
 
@@ -92,6 +101,9 @@ typedef struct {
     uint8_t    npts;
     uint8_t    _pad[3];
     fence_pt_t pts[FENCE_MAX_PTS];
+    /* 0.5.6 加在末尾：旧版 NVS 里的围栏（没有这两项）读出来补默认值 */
+    uint16_t   w_m;            /* 边界附近延长定位的范围（米），0 = 不延长 */
+    uint16_t   ext_s;          /* 0.6.0 起不用（延长定位去掉了），只为 NVS 布局保留，恒为 0 */
 } ct_fence_t;
 
 uint32_t ct_fence_ver(void);          /* 单只已生效的版本 */
@@ -105,5 +117,10 @@ const ct_fence_t *ct_fence_effective(const char **src_out);
 
 /* 当前生效围栏的标识（来源 + 版本），变了就要重置判定状态。无围栏 = 0 */
 uint32_t ct_fence_key(void);
+
+/* 围栏数据 + 判定状态的锁（递归）：后台上报任务收下行（换围栏）的同时，
+ * 警戒模式每秒在判定。apply 下行和 fence_run 的公开函数都在锁里做。 */
+void ct_fence_lock(void);
+void ct_fence_unlock(void);
 
 #endif /* CT_CONFIG_H */

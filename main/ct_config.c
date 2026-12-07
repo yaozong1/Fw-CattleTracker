@@ -10,6 +10,8 @@
 #include "nvs.h"
 #include "cJSON.h"
 #include "hardware_config.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "CTCFG";
 
@@ -79,8 +81,7 @@ static uint32_t s_diag_ver;               /* NVS：最近一次开始执行的�
 static ct_fence_t s_fence[2];
 static uint32_t   s_fv_ann[2];            /* 本次连网 fence_ver 宣告的版本（RAM，只在本轮有效） */
 RTC_DATA_ATTR static uint32_t s_fence_rej[2];   /* 被拒收过的版本：宣告的还是它就不再拉（省流量） */
-static uint32_t s_diag_req_ver;           /* 本次连网收到、还没执行的诊断（RAM，只在本轮有效） */
-static uint16_t s_diag_req_min;
+static ct_diag_req_t s_diag_req;          /* 本次连网收到、还没执行的诊断（RAM，只在本轮有效），ver 0 = 没有 */
 
 static void state_defaults(void)
 {
@@ -122,8 +123,14 @@ static void fence_load(nvs_handle_t h, int k)
     size_t sz = sizeof(tmp);
     memset(&s_fence[k], 0, sizeof(s_fence[k]));
     s_fence[k].magic = FENCE_MAGIC;
+    const size_t old_sz = offsetof(ct_fence_t, w_m);     /* 0.5.5 及以前存的长度 */
+    memset(&tmp, 0, sizeof(tmp));
     if (nvs_get_blob(h, k ? NVS_KEY_FALL : NVS_KEY_FID, &tmp, &sz) == ESP_OK &&
-        sz == sizeof(tmp) && tmp.magic == FENCE_MAGIC) {
+        (sz == sizeof(tmp) || sz == old_sz) && tmp.magic == FENCE_MAGIC) {
+        if (sz == old_sz) {
+            tmp.w_m   = CT_FENCE_W_DEF;
+            tmp.ext_s = 0;
+        }
         s_fence[k] = tmp;
     }
 }
@@ -138,8 +145,22 @@ static const char *fence_mode_str(uint8_t m)
     }
 }
 
+static SemaphoreHandle_t s_fence_mtx;
+
+void ct_fence_lock(void)
+{
+    if (!s_fence_mtx) s_fence_mtx = xSemaphoreCreateRecursiveMutex();   /* 第一次在 app_main 里（单任务）调到 */
+    xSemaphoreTakeRecursive(s_fence_mtx, portMAX_DELAY);
+}
+
+void ct_fence_unlock(void)
+{
+    if (s_fence_mtx) xSemaphoreGiveRecursive(s_fence_mtx);
+}
+
 void ct_cfg_load(void)
 {
+    if (!s_fence_mtx) s_fence_mtx = xSemaphoreCreateRecursiveMutex();
     state_defaults();
     memset(s_fence, 0, sizeof(s_fence));
     s_fence[0].magic = s_fence[1].magic = FENCE_MAGIC;
@@ -226,18 +247,17 @@ uint32_t ct_fence_key(void)
     return (f->ver << 1) | (f == &s_fence[0] ? 1u : 0u);
 }
 
-bool ct_diag_pending(uint32_t *ver, uint16_t *minutes)
+bool ct_diag_pending(ct_diag_req_t *req)
 {
-    if (s_diag_req_ver == 0) return false;
-    if (ver) *ver = s_diag_req_ver;
-    if (minutes) *minutes = s_diag_req_min;
+    if (s_diag_req.ver == 0) return false;
+    if (req) *req = s_diag_req;
     return true;
 }
 
 void ct_diag_mark_started(uint32_t ver)
 {
     s_diag_ver = ver;
-    s_diag_req_ver = 0;
+    s_diag_req.ver = 0;
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
         ESP_LOGE(TAG, "nvs_open 失败：诊断 v%lu 没记下来，下次连网可能再跑一遍", (unsigned long)ver);
@@ -345,14 +365,57 @@ static void apply_diag(cJSON *o, uint32_t ver)
 #if CT_GNSS_DIAG
     uint32_t m = 0;
     bool present = false;
+    const cJSON *mode = cJSON_GetObjectItemCaseSensitive(o, "mode");
+    if (cJSON_IsString(mode) && strcmp(mode->valuestring, "exp") == 0) {
+        /* 星座对比实验：{"ver":n,"mode":"exp","setups":["A","B"],"cycles":5,"gap_s":60} */
+        ct_diag_req_t r = { .ver = ver, .mode = 1, .cycles = CT_EXP_CYCLES_DEF };
+        const cJSON *su = cJSON_GetObjectItemCaseSensitive(o, "setups");
+        int ns = cJSON_IsArray(su) ? cJSON_GetArraySize(su) : 0;
+        if (ns < 1 || ns > 3) {
+            reject(CT_DL_DIAG, ver, "setups must be 1-3 of \"A\"-\"D\"");
+            return;
+        }
+        for (int i = 0; i < ns; ++i) {
+            const cJSON *it = cJSON_GetArrayItem(su, i);
+            char c = cJSON_IsString(it) && strlen(it->valuestring) == 1 ? it->valuestring[0] : 0;
+            if (c < 'A' || c > 'D' || memchr(r.setups, c, (size_t)i)) {
+                reject(CT_DL_DIAG, ver, "setups must be 1-3 different of \"A\"-\"D\"");
+                return;
+            }
+            r.setups[i] = c;
+        }
+        r.n_setups = (uint8_t)ns;
+        uint32_t cy = CT_EXP_CYCLES_DEF;
+        if (!get_uint(o, "cycles", CT_EXP_CYCLES_MIN, CT_EXP_CYCLES_MAX, &cy, &present)) {
+            char why[64];
+            snprintf(why, sizeof(why), "cycles must be an integer %d-%d", CT_EXP_CYCLES_MIN, CT_EXP_CYCLES_MAX);
+            reject(CT_DL_DIAG, ver, why);
+            return;
+        }
+        r.cycles = (uint8_t)cy;
+        uint32_t gp = CT_EXP_GAP_S;
+        if (!get_uint(o, "gap_s", CT_EXP_GAP_MIN, CT_EXP_GAP_MAX, &gp, &present)) {
+            char why[64];
+            snprintf(why, sizeof(why), "gap_s must be an integer %d-%d", CT_EXP_GAP_MIN, CT_EXP_GAP_MAX);
+            reject(CT_DL_DIAG, ver, why);
+            return;
+        }
+        r.gap_s = (uint16_t)gp;
+        s_diag_req = r;
+        clear_err_if(CT_DL_DIAG);
+        ESP_LOGW(TAG, "收到星座对比实验 v%lu：配置 %.*s，%u 轮，Backup %u s（本轮上报之后开始）",
+                 (unsigned long)ver, ns, r.setups, r.cycles, r.gap_s);
+        return;
+    }
     if (!get_uint(o, "minutes", 1, CT_DIAG_MIN_MAX, &m, &present) || !present) {
         char why[64];
         snprintf(why, sizeof(why), "minutes must be an integer 1-%d", CT_DIAG_MIN_MAX);
         reject(CT_DL_DIAG, ver, why);
         return;
     }
-    s_diag_req_ver = ver;
-    s_diag_req_min = (uint16_t)m;
+    memset(&s_diag_req, 0, sizeof(s_diag_req));
+    s_diag_req.ver = ver;
+    s_diag_req.minutes = (uint16_t)m;
     clear_err_if(CT_DL_DIAG);
     ESP_LOGW(TAG, "收到 GNSS 诊断 v%lu：%lu 分钟（本轮上报之后开始）", (unsigned long)ver, (unsigned long)m);
 #else
@@ -384,7 +447,7 @@ static bool get_num(const cJSON *v, double *out)
 }
 
 /* fence / all/fence：
- *   {"ver":n,"enabled":true,"poly":[[lat,lng],...],"u_m":30,"n_confirm":2}
+ *   {"ver":n,"enabled":true,"poly":[[lat,lng],...],"u_m":30,"n_confirm":2,"w_m":50}（ext_s 0.6.0 起忽略）
  *   {"ver":n,"enabled":false}
  *   {"ver":n,"use":"all"}            只有单只可以用：跟随全群 */
 static void apply_fence(ct_dl_topic_t t, cJSON *o, uint32_t ver)
@@ -427,6 +490,14 @@ static void apply_fence(ct_dl_topic_t t, cJSON *o, uint32_t ver)
             reject(t, ver, why);
             return;
         }
+        uint32_t w = CT_FENCE_W_DEF;
+        if (!get_uint(o, "w_m", 0, CT_FENCE_W_MAX, &w, &present)) {
+            snprintf(why, sizeof(why), "w_m must be an integer 0-%d", CT_FENCE_W_MAX);
+            s_fence_rej[k] = ver;
+            reject(t, ver, why);
+            return;
+        }
+        /* ext_s：0.6.0 起去掉了延长定位，收到也忽略 */
         const cJSON *poly = cJSON_GetObjectItemCaseSensitive(o, "poly");
         int np = cJSON_IsArray(poly) ? cJSON_GetArraySize(poly) : -1;
         if (np < 3 || np > FENCE_MAX_PTS) {
@@ -459,6 +530,8 @@ static void apply_fence(ct_dl_topic_t t, cJSON *o, uint32_t ver)
         n.npts = (uint8_t)np;
         n.u_m = (uint16_t)u;
         n.n_confirm = (uint8_t)nc;
+        n.w_m = (uint16_t)w;
+        n.ext_s = 0;
     }
 
     s_fence[k] = n;
@@ -466,7 +539,8 @@ static void apply_fence(ct_dl_topic_t t, cJSON *o, uint32_t ver)
     clear_err_if(t);
     ESP_LOGW(TAG, "已应用 %s v%lu：%s（下一轮生效）", topic_name(t), (unsigned long)ver, fence_mode_str(n.mode));
     if (n.mode == CT_FENCE_POLY) {
-        ESP_LOGW(TAG, "  %u 个顶点，U = %u m，连续 %u 点确认", n.npts, n.u_m, n.n_confirm);
+        ESP_LOGW(TAG, "  %u 个顶点，U = %u m，连续 %u 点确认，警戒区 W = %u m",
+                 n.npts, n.u_m, n.n_confirm, n.w_m);
     }
 }
 
@@ -484,7 +558,7 @@ static uint32_t applied_ver(ct_dl_topic_t t)
     }
 }
 
-void ct_downlink_apply(ct_dl_topic_t t, const char *payload, int len)
+static void downlink_apply(ct_dl_topic_t t, const char *payload, int len)
 {
     ct_cfg();
 
@@ -538,4 +612,11 @@ void ct_downlink_apply(ct_dl_topic_t t, const char *payload, int len)
     else if (t == CT_DL_FENCE || t == CT_DL_ALL_FENCE)         apply_fence(t, o, ver);
     else                      apply_switch(t, o, ver);
     cJSON_Delete(o);
+}
+
+void ct_downlink_apply(ct_dl_topic_t t, const char *payload, int len)
+{
+    ct_fence_lock();
+    downlink_apply(t, payload, len);
+    ct_fence_unlock();
 }

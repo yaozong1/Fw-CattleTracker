@@ -562,6 +562,13 @@ bool motion_read_and_clear_latch(void)
     return ia;
 }
 
+bool motion_poll_latch(void)
+{
+    uint8_t src = 0;
+    if (!lis2dh12_read_register(LIS2DH12_INT1_SRC, &src)) return true;
+    return (src & 0x40) != 0;
+}
+
 int motion_activity_mg(uint32_t window_ms, int *pct_out, int *peak_mg_out)
 {
     /* ODR 开到 100 Hz，而采样间隔是 20 ms(50 Hz)：保证每次读到的都是新样本。

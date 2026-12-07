@@ -1265,6 +1265,299 @@ static bool wait_for_good_fix(uint32_t timeout_ms, gnss_gga_epoch_t *out)
     return false;
 }
 
+
+/* ================= 0.5.6：延长定位 + 报警期间连续定位 ================= */
+
+static int cmp_dbl(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+/* 本次启动里 GNSS 是不是醒着（报警连续定位要接着用，不要再打一次 RESET） */
+static bool s_gnss_running;
+
+
+/* ================= 0.6.0：后台上报任务 =================
+ * 警戒模式里判定每秒一次，不能被一次 20~60 s 的联网卡住，所以上报交给这个任务。
+ * 一个槽：新的请求直接覆盖还没开始发的那条（只有最新的有意义）；正在发的那条不受影响。
+ * 发完槽里没有新请求就把模组关掉（QPOWD + 断轨）。 */
+#if ENABLE_MQTT
+typedef struct {
+    ct_report_t    rp;
+    track_report_t tr;
+    uint8_t        fcode;     /* 投递时的围栏状态码，发成功后交回 fence_run */
+} up_req_t;
+
+static up_req_t          s_up_req;
+static volatile bool     s_up_pending;
+static volatile bool     s_up_busy;
+static SemaphoreHandle_t s_up_mtx;
+static TaskHandle_t      s_up_task;
+
+static void uploader_task(void *pv)
+{
+    (void)pv;
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        bool locked = false;
+        while (1) {
+            up_req_t q;
+            xSemaphoreTake(s_up_mtx, portMAX_DELAY);
+            bool have = s_up_pending;
+            if (have) { q = s_up_req; s_up_pending = false; s_up_busy = true; }
+            xSemaphoreGive(s_up_mtx);
+            if (!have) break;
+
+            if (!locked) {
+                modem_bus_lock(portMAX_DELAY);
+                locked = true;
+                battery_snapshot_idle();            /* 模组还没上电：空载电压 */
+            }
+            q.rp.vbat = s_vbat_idle;
+            seq_begin();
+            if (!modem_is_powered()) { modem_power_cycle(); step("模组开机"); }
+            bool ok = ct_report(&q.rp);
+            track_note_publish(ok);
+            fence_run_note_reported_code(q.fcode, ok);
+            if (ok) {
+#if ENABLE_DEEP_SLEEP
+                app_note_publish_ok();
+#endif
+            }
+            seq_report(ok ? "后台上报（成功）" : "后台上报（失败）");
+            s_up_busy = false;
+        }
+        if (locked) {
+            modem_power_down_full();
+            modem_bus_unlock();
+        }
+        s_up_busy = false;
+    }
+}
+
+static void uploader_start(void)
+{
+    if (s_up_task) return;
+    s_up_mtx = xSemaphoreCreateMutex();
+    xTaskCreate(uploader_task, "uploader", 6144, NULL, 7, &s_up_task);
+}
+
+/* 投递一条上报。tr = 记到 tracking_policy 里的原因（心跳 / 动作限频按投递时刻算） */
+static void upload_post(const ct_report_t *rp, track_report_t tr)
+{
+    uploader_start();
+    xSemaphoreTake(s_up_mtx, portMAX_DELAY);
+    if (s_up_pending) ESP_LOGW("UPLOAD", "上一条还没开始发，被新的 [%s] 覆盖", ct_reason_str(rp->reason));
+    s_up_req.rp = *rp;
+    s_up_req.tr = tr;
+    s_up_req.fcode = fence_run_state_code();
+    s_up_pending = true;
+    fence_run_note_posted(s_up_req.fcode);
+    xSemaphoreGive(s_up_mtx);
+    track_note_report(tr, ct_mono_s());     /* 失败也记一次，和同步上报一样 */
+    ESP_LOGI("UPLOAD", "投递上报 [%s]%s", ct_reason_str(rp->reason), s_up_busy ? "（前一条还在发）" : "");
+    xTaskNotifyGive(s_up_task);
+}
+
+/* 等后台上报全部做完（模组已关）。返回 false = 超时 */
+static bool upload_flush(uint32_t timeout_s)
+{
+    if (!s_up_task) return true;
+    TickType_t t0 = xTaskGetTickCount();
+    while (s_up_pending || s_up_busy) {
+        if ((xTaskGetTickCount() - t0) >= pdMS_TO_TICKS(timeout_s * 1000U)) {
+            ESP_LOGW("UPLOAD", "等后台上报超过 %lu s，不等了", (unsigned long)timeout_s);
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    /* 任务发完到关模组之间还有一小段：拿一下总线锁确认它放手了 */
+    modem_bus_lock(portMAX_DELAY);
+    modem_bus_unlock();
+    return true;
+}
+#else
+static void upload_post(const ct_report_t *rp, track_report_t tr) { (void)rp; track_note_report(tr, ct_mono_s()); }
+static bool upload_flush(uint32_t timeout_s) { (void)timeout_s; return true; }
+#endif
+
+static track_report_t tr_of(ct_reason_t r)
+{
+    switch (r) {
+        case CT_REASON_BOOT:      return TRACK_RPT_BOOT;
+        case CT_REASON_MOTION:    return TRACK_RPT_MOTION;
+        case CT_REASON_HEARTBEAT: return TRACK_RPT_HEARTBEAT;
+        case CT_REASON_FENCE:
+        case CT_REASON_ALARM:     return TRACK_RPT_FENCE;
+        default:                  return TRACK_RPT_NONE;
+    }
+}
+
+/* ================= 0.6.0：警戒模式（FENCE_LOGIC.md §4） =================
+ * GNSS 已经醒着（g0 = 唤醒 GNSS 的时刻，余量 m 按它算）。ESP32 不睡，每秒：
+ *   最近 CT_WATCH_CONFIRM_S 秒的合格点取中位 → fence_run_watch_eval（出界 / 回来都要连续 3 s 越过 ±m）
+ * pending = 进来之前这一轮本来要报的（boot / motion / heartbeat），第一次判完再投递，带上判定结果。
+ * 返回 true = 最后这段时间动过（睡觉按「锁存=1」算），false = 因静止退出。 */
+#define WATCH_RING 8
+static bool fence_watch_run(TickType_t g0, const ct_report_t *pending)
+{
+    ESP_LOGW("FENCE", "===== 警戒模式：GNSS 一直开，每秒判一次%s =====",
+             fence_run_alarm() ? "（报警中）" : "");
+    fence_run_set_watch(true);
+    bool armed = motion_arm_for_sleep();               /* 用锁存位看「静止多久了」 */
+    if (!armed) ESP_LOGW("FENCE", "加速度计布防失败：警戒里不判静止");
+
+    struct { double la, lo; TickType_t t; } ring[WATCH_RING];
+    int rn = 0, rh = 0;
+    uint32_t last_seq = 0;
+    gnss_gga_epoch_t ep, last_good = {0};
+    TickType_t now = xTaskGetTickCount();
+    TickType_t t_eval = now, t_good = now, t_still = now, t_poll = now, t_charge = now, t_start = now;
+    int deep_s = 0;
+    bool posted_pending = (pending == NULL);
+    bool moved = true;
+    const char *why = "?";
+
+    while (1) {
+        now = xTaskGetTickCount();
+        if (gnss_get_gga_epoch(&ep) && ep.seq != last_seq) {
+            last_seq = ep.seq;
+            if (fix_reject_reason(&ep, NULL, 0) == NULL) {
+                ring[rh].la = ep.lat_deg; ring[rh].lo = ep.lon_deg; ring[rh].t = now;
+                rh = (rh + 1) % WATCH_RING;
+                if (rn < WATCH_RING) rn++;
+                last_good = ep;
+                t_good = now;
+            }
+        }
+
+        /* ---- 加速度计：每 5 s 读一次锁存 ---- */
+        if (armed && (now - t_poll) >= pdMS_TO_TICKS(5000)) {
+            t_poll = now;
+            if (motion_poll_latch()) {
+                t_still = now;
+                uint32_t ms = ct_mono_s();
+                track_note_motion(ms);
+                /* 走动中到了 motion 上报时间：照常报（定位用警戒里最新的点） */
+                if (posted_pending && track_motion_report_due(ms) && rn > 0) {
+                    ct_report_t rp = {
+                        .reason = CT_REASON_MOTION, .gnss_tried = true, .fix_ok = true, .ttff_s = -1.0f,
+                        .fix = last_good, .act_event = "motion", .act_mg = -1,
+                        .still_min = 0, .fix_mono_s = ms,
+                        .fix_s = (float)((now - g0) * portTICK_PERIOD_MS) / 1000.0f,
+                    };
+                    upload_post(&rp, TRACK_RPT_MOTION);
+                }
+            }
+        }
+
+        if ((now - t_eval) >= pdMS_TO_TICKS(1000)) {
+            t_eval = now;
+            float on_s = (float)((now - g0) * portTICK_PERIOD_MS) / 1000.0f;
+            fence_run_sync();
+            if (ct_fence_key() == 0) { why = "围栏关了"; break; }
+
+            /* 最近 CT_WATCH_CONFIRM_S 秒的合格点 → 中位 */
+            double la[WATCH_RING], lo[WATCH_RING];
+            int n = 0;
+            for (int k = 0; k < rn; ++k) {
+                if ((now - ring[k].t) <= pdMS_TO_TICKS(CT_WATCH_CONFIRM_S * 1000U)) {
+                    la[n] = ring[k].la; lo[n] = ring[k].lo; n++;
+                }
+            }
+            bool alarm = fence_run_alarm();
+            if (n > 0) {
+                qsort(la, n, sizeof(double), cmp_dbl);
+                qsort(lo, n, sizeof(double), cmp_dbl);
+                double mla = la[n / 2], mlo = lo[n / 2];
+                gnss_last_location.lat_deg = mla;
+                gnss_last_location.lon_deg = mlo;
+                fence_eval_t fe = fence_run_watch_eval(mla, mlo, on_s);
+                alarm = fence_run_alarm();
+
+                ct_report_t rp = {
+                    .reason = CT_REASON_FENCE, .gnss_tried = true, .fix_ok = true, .ttff_s = -1.0f,
+                    .fix = last_good, .act_event = NULL, .act_mg = -1,
+                    .still_min = track_still_min(ct_mono_s()),
+                    .fix_mono_s = ct_mono_s(), .fix_s = on_s,
+                };
+                rp.fix.lat_deg = mla;
+                rp.fix.lon_deg = mlo;
+                int due = fence_run_report_due();
+                if (!posted_pending) {
+                    /* 这一轮本来要报的那条：带上第一次判定的结果；状态变了就改成 fence */
+                    ct_report_t pr = *pending;
+                    pr.fix_ok = true; pr.gnss_tried = true;
+                    pr.fix = rp.fix; pr.fix_mono_s = rp.fix_mono_s; pr.fix_s = on_s;
+                    if (due == 1) pr.reason = CT_REASON_FENCE;
+                    else if (due == 2) pr.reason = CT_REASON_ALARM;
+                    upload_post(&pr, due ? TRACK_RPT_FENCE : tr_of(pending->reason));
+                    posted_pending = true;
+                } else if (due) {
+                    rp.reason = (due == 1) ? CT_REASON_FENCE : CT_REASON_ALARM;
+                    upload_post(&rp, TRACK_RPT_FENCE);
+                } else if (track_heartbeat_due(ct_mono_s())) {
+                    rp.reason = CT_REASON_HEARTBEAT;
+                    upload_post(&rp, TRACK_RPT_HEARTBEAT);
+                }
+
+                /* 回到 W + m 以外持续 CT_WATCH_DEEP_S 秒 → 离开警戒 */
+                if (!alarm && fe.evaluated &&
+                    fe.d_m > (double)fence_run_w_m() + (double)fence_run_margin_m(on_s)) deep_s++;
+                else deep_s = 0;
+            } else {
+                deep_s = 0;
+            }
+            fence_run_conn_blink(alarm);
+
+            if (!alarm) {
+                uint32_t dt = (uint32_t)((now - t_charge) * portTICK_PERIOD_MS / 1000U);
+                if (dt) { fence_run_watch_charge(dt); t_charge += pdMS_TO_TICKS(dt * 1000U); }
+            } else {
+                t_charge = now;
+            }
+
+            if (alarm) {
+                /* 报警第二、三段：只警戒一小段，没回来就再睡（第一段满 20 min 时也从这里出去） */
+                if (fence_run_alarm_phase() >= 2 &&
+                    (now - t_start) >= pdMS_TO_TICKS(CT_ALARM_SEG_S * 1000U)) {
+                    why = "报警中，这一段警戒到时间了"; break;
+                }
+            } else {
+                if (deep_s >= CT_WATCH_DEEP_S) { why = "回到 W 以外"; break; }
+                if (armed && (now - t_still) >= pdMS_TO_TICKS(CT_WATCH_STILL_S * 1000U)) {
+                    why = "静止"; moved = false; break;
+                }
+                if (fence_run_watch_left_s() == 0) { why = "这一小时的警戒预算用完了"; break; }
+                if ((now - t_good) >= pdMS_TO_TICKS(CT_WATCH_NOFIX_S * 1000U)) { why = "没有合格定位"; break; }
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+
+    fence_run_conn_blink(false);
+    fence_run_set_watch(false);
+    float on_s = (float)((xTaskGetTickCount() - g0) * portTICK_PERIOD_MS) / 1000.0f;
+    ESP_LOGW("FENCE", "===== 警戒结束：%s（GNSS 开了 %.0f s，状态 %s，预算剩 %lu s） =====",
+             why, (double)on_s, fence_run_alarm() ? "报警" : "未报警", (unsigned long)fence_run_watch_left_s());
+
+    /* 本来要报的还没报（一直没有合格点）→ 不带定位报出去；状态变了没报成功的 → 补一次 */
+    if (!posted_pending) {
+        ct_report_t pr = *pending;
+        pr.fix_ok = false;
+        upload_post(&pr, tr_of(pending->reason));
+    } else if (fence_run_report_due() == 1) {
+        ct_report_t rp = {
+            .reason = CT_REASON_FENCE, .gnss_tried = true, .fix_ok = rn > 0, .ttff_s = -1.0f,
+            .fix = last_good, .act_mg = -1, .still_min = -1, .fix_mono_s = ct_mono_s(), .fix_s = on_s,
+        };
+        upload_post(&rp, TRACK_RPT_FENCE);
+    }
+    upload_flush(CT_WATCH_FLUSH_S);
+    return moved;
+}
+
 static void manual_publish_task(void *pv)
 {
     (void)pv;
@@ -1320,6 +1613,7 @@ static void manual_publish_task(void *pv)
         .act_mg     = -1,
         .still_min  = -1,
         .vbat       = s_vbat_idle,
+        .fix_s      = -1.0f,
     };
     if (rp.fix_ok) { ct_time_from_gnss(); }
     bool ok = ct_report(&rp);
@@ -1560,6 +1854,11 @@ static void cycle_sleep(bool latched)
 {
     track_sleep_t sp = track_sleep_plan(latched, ct_mono_s());
     track_sleep_apply_fence(&sp, latched, fence_run_need_fix());
+    uint32_t cap = fence_run_sleep_cap_s(latched);  /* 报警各阶段 / 疑似出界 + 静止（0.6.0） */
+    if (cap && sp.sleep_s > cap) {
+        ESP_LOGI("TRACK", "围栏：这一觉最多 %lu s（报警阶段 %d）", (unsigned long)cap, fence_run_alarm_phase());
+        sp.sleep_s = cap;
+    }
     ESP_LOGI("TRACK", "睡眠计划：锁存=%d -> %s %lu s（距心跳 %lu s）",
              (int)latched,
              sp.arm_ext1 ? "A 长睡(ext1)" : (CT_WAKE_EXT1 ? "B 冷却" : "轮询"),
@@ -1590,6 +1889,25 @@ void gps_mqtt_cycle_task(void* pv)
     while (1) {
         bool powered_modem = false;
         bool woke_gnss     = false;
+
+        /* ---- 0) 报警第一段：警戒模式，直到解除后离开 / 进入第二段（0.6.0） ---- */
+        fence_run_sync();
+        if (fence_run_alarm_phase() == 1) {
+            TickType_t g0 = xTaskGetTickCount();
+            if (!s_gnss_running) {
+                gnss_enable(true);
+                gnss_reset_release();
+                gnss_wake_from_standby2();
+                gnss_reset_state_for_ttff();
+                s_gnss_running = true;
+            }
+            bool mv = fence_watch_run(g0, NULL);
+            gnss_enter_standby2();
+            s_gnss_running = false;
+            modem_power_enable(false);
+            cycle_sleep(mv);
+            continue;
+        }
 
         /* ---- 1) 运动判定 + 上报决策 ----
          * 放在唤醒 GNSS 之前：不上报的轮次 GNSS 一直在 Backup，RESET_N 都不用打。 */
@@ -1627,6 +1945,7 @@ void gps_mqtt_cycle_task(void* pv)
             .act_mg     = ti.activity_mg,
             .still_min  = td.still_min,
             .vbat       = 0.0f,
+            .fix_s      = -1.0f,
         };
 
         /* ---- 2) 定位 ---- */
@@ -1636,6 +1955,8 @@ void gps_mqtt_cycle_task(void* pv)
             gnss_reset_release();
             gnss_wake_from_standby2();
             woke_gnss = true;
+            s_gnss_running = true;
+            if (td.cold_boot) gnss_navsat_ensure(CT_GNSS_NAVSAT_DEF);   /* 上电 / 复位：星座设置不对就改回来并保存 */
 
             gnss_last_location.valid = false;
             gnss_reset_state_for_ttff();
@@ -1650,6 +1971,7 @@ void gps_mqtt_cycle_task(void* pv)
                 rp.fix_ok = true;
                 rp.fix_mono_s = ct_mono_s();
                 rp.ttff_s = (float)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS) / 1000.0f;
+                rp.fix_s  = rp.ttff_s;
                 gnss_last_location.lat_deg = rp.fix.lat_deg;   /* 让其它地方看到的也是这一点 */
                 gnss_last_location.lon_deg = rp.fix.lon_deg;
                 ESP_LOGI("GPS", "定位：%.6f, %.6f  卫星 %d  HDOP %.1f  用时 %.1f s",
@@ -1657,11 +1979,34 @@ void gps_mqtt_cycle_task(void* pv)
                 if (!ct_time_from_gnss()) {
                     ESP_LOGW("GPS", "RMC 没有日期，本轮不用 GNSS 校时");
                 }
-                /* 围栏判定：只用合格的定位（定位失败 / 沿用旧位置都不算） */
-                fence_eval_t fe = fence_run_eval(rp.fix.lat_deg, rp.fix.lon_deg);
-                if (fe.step.entered_alarm || fe.step.left_alarm) {
+                /* 警戒模式（0.6.0）：W 以内 / 界外 / 报警中 → GNSS 不关，每秒判一次，由它决定；
+                 * 这一轮本来要报的交给它在第一次判定之后投递 */
+                double d0;
+                bool have_d = fence_run_dist(rp.fix.lat_deg, rp.fix.lon_deg, &d0);
+                if (have_d) {
+                    battery_snapshot_idle();
+                    if (fence_run_want_watch(d0, s_vbat_idle)) {
+#if ENABLE_DEEP_SLEEP
+                        app_note_fix_ok();
+#endif
+                        rp.vbat = s_vbat_idle;
+                        bool mv = fence_watch_run(t0, td.report != TRACK_RPT_NONE ? &rp : NULL);
+                        gnss_enter_standby2();
+                        s_gnss_running = false;
+                        modem_power_enable(false);
+                        cycle_sleep(mv);
+                        continue;
+                    }
+                }
+                /* 不进警戒（离边界远 / 预算用完 / 电池低）：快照，直接用快速定位（余量按开机时长，约 12 m） */
+                fence_run_eval(rp.fix.lat_deg, rp.fix.lon_deg, rp.fix_s);
+                int due = fence_run_report_due();
+                if (due == 1) {
                     rp.reason = CT_REASON_FENCE;
                     if (td.report == TRACK_RPT_NONE) td.report = TRACK_RPT_FENCE;
+                } else if (due == 2 && td.report == TRACK_RPT_NONE) {
+                    rp.reason = CT_REASON_ALARM;
+                    td.report = TRACK_RPT_FENCE;
                 }
 #if ENABLE_DEEP_SLEEP
                 app_note_fix_ok();
@@ -1678,6 +2023,7 @@ void gps_mqtt_cycle_task(void* pv)
         if (td.report == TRACK_RPT_NONE) {
             ESP_LOGI("TRACK", "围栏确认定位完成，报警状态没变，本轮不上报");
             gnss_enter_standby2();
+            s_gnss_running = false;
             modem_power_enable(false);
             cycle_sleep(ti.latched);
             continue;
@@ -1703,6 +2049,7 @@ void gps_mqtt_cycle_task(void* pv)
 
         bool pub_ok = ct_report(&rp);
         track_note_publish(pub_ok);
+        if (pub_ok) fence_run_note_reported();
         seq_report(pub_ok ? "上报（成功）" : "上报（失败）");
 #if ENABLE_DEEP_SLEEP
         if (pub_ok) { app_note_publish_ok(); }
@@ -1716,18 +2063,23 @@ void gps_mqtt_cycle_task(void* pv)
          * 模组总线锁还拿着；诊断里会自己关 / 开 EG800，结束时模组是开着的，
          * 下面第 4 步照常 QPOWD + 断轨 + 解锁。GNSS 结束时还醒着，第 4 步送回 Backup。 */
         {
-            uint32_t dver = 0;
-            uint16_t dmin = 0;
-            if (ct_diag_pending(&dver, &dmin)) {
-                gnss_diag_run(dver, dmin);
+            ct_diag_req_t dr;
+            if (ct_diag_pending(&dr)) {
+                if (dr.mode == 1) gnss_exp_run(&dr);
+                else              gnss_diag_run(dr.ver, dr.minutes);
                 woke_gnss = true;
             }
         }
 #endif
 
-        /* ---- 4) 省电：GNSS Backup + 模组关机断轨 + 深睡 ---- */
-        if (woke_gnss) {
+        /* ---- 4) 省电：GNSS Backup + 模组关机断轨 + 深睡 ----
+         * 例外：刚进入报警第一段（快照判出来的，没进警戒）→ GNSS 不关，关掉模组后回到循环开头进警戒 */
+        bool to_cont = fence_run_alarm_phase() == 1;
+        if (to_cont && woke_gnss) {
+            ESP_LOGW("FENCE", "出界报警：GNSS 保持开着，转入连续定位");
+        } else if (woke_gnss) {
             gnss_enter_standby2();
+            s_gnss_running = false;
         } else {
             gnss_ensure_standby_fast();
         }
@@ -1739,6 +2091,7 @@ void gps_mqtt_cycle_task(void* pv)
         } else {
             modem_power_enable(false);
         }
+        if (to_cont) continue;
         cycle_sleep(ti.latched);
     }
 }

@@ -156,6 +156,9 @@ static volatile int  gnss_qack_group  = -1;
 static volatile int  gnss_qack_sub    = -1;
 static volatile bool gnss_qack_is_ack = false;
 static volatile bool gnss_qack_seen   = false;
+/* CFG-NAVSAT 查询的回复（06/0C，4 字节掩码）。gnss_navsat_get() 用 */
+static volatile uint32_t gnss_navsat_rx_mask = 0;
+static volatile uint32_t gnss_navsat_rx_seq  = 0;
 
 // 基准测试结束后，停止 GNSS 接收
 volatile bool gnss_should_stop = false;
@@ -451,6 +454,78 @@ bool gnss_wait_for_activity2(uint32_t timeout_ms)
 #endif
 
 // 等待 Quectel 二进制 ACK-ACK（组/子 ID 匹配）
+static bool gnss_wait_quectel_ack(uint8_t group, uint8_t sub, uint32_t timeout_ms);
+
+/* ---- 星座设置（CFG-NAVSAT，2026-12-04，GNSS 星座对比实验用）---- */
+bool gnss_navsat_get(uint32_t *mask, uint32_t timeout_ms)
+{
+    uint32_t seq0 = gnss_navsat_rx_seq;
+    gnss_send_quectel_bin(0x06, 0x0C, NULL, 0);
+    TickType_t t0 = xTaskGetTickCount();
+    while ((xTaskGetTickCount() - t0) < pdMS_TO_TICKS(timeout_ms)) {
+        if (gnss_navsat_rx_seq != seq0) {
+            if (mask) *mask = gnss_navsat_rx_mask;
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return false;
+}
+
+/* 读星座设置，读不到就隔 1 s 再试（刚唤醒时模组可能还没准备好回二进制命令），最多 tries 次 */
+bool gnss_navsat_get_retry(uint32_t *mask, int tries)
+{
+    for (int i = 0; i < tries; ++i) {
+        if (gnss_navsat_get(mask, 1000)) return true;
+        ESP_LOGW(TAG, "CFG-NAVSAT 读取没回应（第 %d/%d 次）", i + 1, tries);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    return false;
+}
+
+/* CFG-CFG：把当前所有设置存进模组 Flash（clear 0, save 0x2F），断电 / 复位后仍然有效 */
+bool gnss_cfg_save(void)
+{
+    const uint8_t p[8] = { 0, 0, 0, 0, 0x2F, 0, 0, 0 };
+    gnss_qack_seen = false;
+    gnss_qack_group = gnss_qack_sub = -1;
+    gnss_send_quectel_bin(0x06, 0x09, p, sizeof(p));
+    bool ok = gnss_wait_quectel_ack(0x06, 0x09, 2000);
+    ESP_LOGI(TAG, "CFG-CFG 保存设置：%s", ok ? "ACK" : "没有 ACK");
+    return ok;
+}
+
+/* 设星座并存进 Flash */
+bool gnss_navsat_set_save(uint32_t mask)
+{
+    bool ok = gnss_navsat_set(mask);
+    ESP_LOGI(TAG, "CFG-NAVSAT 设为 0x%04lX：%s", (unsigned long)mask, ok ? "ACK" : "没有 ACK");
+    return gnss_cfg_save() && ok;
+}
+
+/* 冷启动时调用一次：星座设置不是 want 就改回来并保存。读不到也照样写一次（幂等） */
+void gnss_navsat_ensure(uint32_t want)
+{
+    uint32_t m = 0;
+    bool got = gnss_navsat_get_retry(&m, 3);
+    if (got && m == want) {
+        ESP_LOGI(TAG, "星座设置 0x%04lX，正常", (unsigned long)m);
+        return;
+    }
+    if (got) ESP_LOGW(TAG, "星座设置是 0x%04lX，不是 0x%04lX：改回来并保存", (unsigned long)m, (unsigned long)want);
+    else     ESP_LOGW(TAG, "读不到星座设置：按 0x%04lX 写一次并保存", (unsigned long)want);
+    gnss_navsat_set_save(want);
+}
+
+bool gnss_navsat_set(uint32_t mask)
+{
+    uint8_t p[4] = { (uint8_t)mask, (uint8_t)(mask >> 8), (uint8_t)(mask >> 16), (uint8_t)(mask >> 24) };
+    gnss_qack_seen = false;
+    gnss_qack_group = gnss_qack_sub = -1;
+    gnss_send_quectel_bin(0x06, 0x0C, p, 4);
+    return gnss_wait_quectel_ack(0x06, 0x0C, 1500);
+}
+
 static bool gnss_wait_quectel_ack(uint8_t group, uint8_t sub, uint32_t timeout_ms)
 {
     TickType_t t0 = xTaskGetTickCount();
@@ -1234,6 +1309,11 @@ void gnss_task(void* pv)
                         case Q_C2:
                             if (q_rx_c1 == q_c1 && qb == q_c2) {
                                 // 校验通过。ACK-ACK = 05/01，ACK-NAK = 05/00
+                                if (q_grp == 0x06 && q_sub == 0x0C && q_len == 4) {
+                                    gnss_navsat_rx_mask = (uint32_t)q_buf[0] | ((uint32_t)q_buf[1] << 8) |
+                                                          ((uint32_t)q_buf[2] << 16) | ((uint32_t)q_buf[3] << 24);
+                                    gnss_navsat_rx_seq++;
+                                }
                                 if (q_grp == 0x05 && q_len >= 2) {
                                     gnss_qack_group  = q_buf[0];
                                     gnss_qack_sub    = q_buf[1];

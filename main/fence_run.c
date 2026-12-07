@@ -15,6 +15,7 @@
 
 #include "hardware_config.h"
 #include "ct_config.h"
+#include "ct_proto.h"
 
 static const char *TAG = "FENCE";
 
@@ -27,9 +28,26 @@ RTC_DATA_ATTR static uint16_t   s_magic;
 RTC_DATA_ATTR static uint32_t   s_key;      /* 这份状态属于哪个围栏（ct_fence_key） */
 RTC_DATA_ATTR static fence_sm_t s_sm;
 
+/* ---- 0.5.6：报警节奏、上报、延长预算（RTC，深睡不丢） ---- */
+RTC_DATA_ATTR static uint32_t s_last_fix_s;   /* 最近一次用定位判过的时刻（ct_mono_s） */
+RTC_DATA_ATTR static uint32_t s_alarm_rpt_s;  /* 报警期间最近一次上报的时刻 */
+RTC_DATA_ATTR static uint8_t  s_rpt_code;     /* 最近一次上报出去的状态：0 不在报警 / 1 报警中 */
+/* ---- 0.6.0：警戒模式 ---- */
+RTC_DATA_ATTR static uint32_t s_watch_win_t0; /* 警戒预算的计时窗口起点 */
+RTC_DATA_ATTR static uint32_t s_watch_used_s; /* 本窗口里已警戒的秒数（报警期间不计） */
+RTC_DATA_ATTR static uint8_t  s_susp_still_n; /* 疑似出界 + 静止时已经额外醒来定位的次数 */
+
 /* ---- 本轮 ---- */
 static fence_eval_t       s_eval;
 static esp_timer_handle_t s_buz_timer;
+static volatile bool      s_conn_blink;       /* 醒着时也让 CONN_LED 按报警节奏闪（报警连续定位期间） */
+static bool               s_watch;            /* 本次醒来正在警戒模式 */
+static bool               s_post_valid;       /* 有一条投递给后台上报、还没出结果 */
+static uint8_t            s_post_code;        /* 那一条带的状态码 */
+static uint32_t           s_watch_log_s;      /* 警戒中上次打判定日志的时刻 */
+
+#define LOCK()   ct_fence_lock()
+#define UNLOCK() ct_fence_unlock()
 
 typedef struct {
     uint32_t key;
@@ -57,7 +75,9 @@ static bool buz_level(int64_t ms)
 static void buz_cb(void *arg)
 {
     (void)arg;
-    gpio_set_level(LED_ESP_PIN, buz_level(esp_timer_get_time() / 1000) ? 1 : 0);
+    int64_t ms = esp_timer_get_time() / 1000;
+    gpio_set_level(LED_ESP_PIN, buz_level(ms) ? 1 : 0);
+    if (s_conn_blink) gpio_set_level(LED_CONN_PIN, (ms % CT_ALARM_CONN_PERIOD_MS) < CT_ALARM_CONN_ON_MS ? 1 : 0);
 }
 
 static void buzzer_awake(bool on)
@@ -76,10 +96,19 @@ static void buzzer_awake(bool on)
 
 /* ---------------- 状态 ---------------- */
 
+/* 0 不在报警 / 1 报警中。0.6.0：returning 不再单独上报（警戒里只持续几秒），赶上正常上报就带上 */
+static uint8_t state_code(void)
+{
+    return s_sm.st == FENCE_ST_ALARM ? 1 : 0;
+}
+
 static void reset_state(const char *why)
 {
     bool was_alarm = (s_sm.st == FENCE_ST_ALARM);
     memset(&s_sm, 0, sizeof(s_sm));
+    s_last_fix_s = 0;
+    s_alarm_rpt_s = 0;
+    s_susp_still_n = 0;
     memset(&s_eval, 0, sizeof(s_eval));      /* 本轮的距离是对旧围栏算的，不再上报 */
     s_key = ct_fence_key();
     nvs_save();
@@ -101,6 +130,8 @@ void fence_run_init(void)
             if (nvs_get_blob(h, NVS_KEY_FSM, &v, &sz) == ESP_OK && sz == sizeof(v)) {
                 s_key = v.key;
                 s_sm.st = v.st;
+                /* 复位前的报警开始时间丢了：从现在重新算（报警期间的定位节奏从头开始，偏保守） */
+                s_sm.alarm_t0 = ct_mono_s();
             }
             nvs_close(h);
         }
@@ -110,9 +141,9 @@ void fence_run_init(void)
     const char *src;
     const ct_fence_t *f = ct_fence_effective(&src);
     if (f) {
-        ESP_LOGI(TAG, "围栏：%s v%lu，%u 点，U=%u m，N=%u｜状态 %s%s",
-                 src, (unsigned long)f->ver, f->npts, f->u_m, f->n_confirm,
-                 fence_st_str((fence_st_t)s_sm.st), s_sm.st == FENCE_ST_ALARM ? "【报警中】" : "");
+        ESP_LOGI(TAG, "围栏：%s v%lu，%u 点，U=%u m，N=%u，W=%u m｜状态 %s%s",
+                 src, (unsigned long)f->ver, f->npts, f->u_m, f->n_confirm, f->w_m,
+                 fence_sm_label(&s_sm), s_sm.st == FENCE_ST_ALARM ? "【报警中】" : "");
     } else {
         ESP_LOGI(TAG, "围栏：无（%s）", src);
     }
@@ -121,61 +152,331 @@ void fence_run_init(void)
 
 bool fence_run_sync(void)
 {
+    LOCK();
+    bool r = false;
     uint32_t k = ct_fence_key();
     if (k != s_key) {
         reset_state(k ? "生效的围栏换了" : "围栏已关闭 / 没有围栏");
-        return k != 0;
+        r = k != 0;
     }
-    return false;
+    UNLOCK();
+    return r;
 }
 
-fence_eval_t fence_run_eval(double lat, double lng)
+static fence_params_t params_of(const ct_fence_t *f, float on_s)
 {
+    fence_params_t p = { .u_m = f->u_m, .w_m = f->w_m, .n_confirm = f->n_confirm,
+                         .margin_m = fence_margin_m(on_s < 0 ? 0.0f : on_s) };
+    return p;
+}
+
+static void after_step(void)
+{
+    if (s_eval.step.entered_alarm || s_eval.step.left_alarm) {
+        nvs_save();
+        buzzer_awake(s_eval.step.entered_alarm);
+    }
+}
+
+fence_eval_t fence_run_eval(double lat, double lng, float fix_s)
+{
+    LOCK();
     memset(&s_eval, 0, sizeof(s_eval));
     const char *src;
     const ct_fence_t *f = ct_fence_effective(&src);
-    if (!f) return s_eval;
+    if (!f) { fence_eval_t r = s_eval; UNLOCK(); return r; }
 
+    const char *lab0 = fence_sm_label(&s_sm);
+    uint32_t now = ct_mono_s();
+    fence_params_t p = params_of(f, fix_s);
     s_eval.evaluated = true;
     s_eval.d_m  = fence_signed_dist_m(f->pts, f->npts, lat, lng);
-    s_eval.step = fence_sm_step(&s_sm, s_eval.d_m, f->u_m, f->n_confirm);
+    s_eval.step = fence_sm_step(&s_sm, s_eval.d_m, &p, now);
+    s_last_fix_s = now;
 
-    ESP_LOGW(TAG, "围栏判定：距边界 %+.1f m（U=%u）→ %s → %s%s%s",
-             s_eval.d_m, f->u_m,
-             fence_st_str(s_eval.step.before), fence_st_str(s_eval.step.after),
+    ESP_LOGW(TAG, "围栏判定（快照，GNSS 开了 %.0f s，余量 %.0f m）：距边界 %+.1f m（U=%u W=%u）→ %s → %s%s%s",
+             (double)(fix_s < 0 ? 0 : fix_s), (double)p.margin_m, s_eval.d_m, f->u_m, f->w_m,
+             lab0, fence_sm_label(&s_sm),
              s_eval.step.entered_alarm ? "【出界报警】" : "",
              s_eval.step.left_alarm ? "【已返回，报警解除】" : "");
     if (s_sm.out_cnt || s_sm.in_cnt) {
         ESP_LOGI(TAG, "  确认中：界外 %u/%u，回到界内 %u/%u，下一轮醒来强制定位",
                  s_sm.out_cnt, f->n_confirm, s_sm.in_cnt, f->n_confirm);
     }
-    if (s_eval.step.entered_alarm || s_eval.step.left_alarm) {
-        nvs_save();
-        buzzer_awake(s_eval.step.entered_alarm);
+    after_step();
+    fence_eval_t r = s_eval;
+    UNLOCK();
+    return r;
+}
+
+fence_eval_t fence_run_watch_eval(double lat, double lng, float gnss_on_s)
+{
+    LOCK();
+    memset(&s_eval, 0, sizeof(s_eval));
+    const char *src;
+    const ct_fence_t *f = ct_fence_effective(&src);
+    if (!f) { fence_eval_t r = s_eval; UNLOCK(); return r; }
+
+    const char *lab0 = fence_sm_label(&s_sm);
+    uint32_t now = ct_mono_s();
+    fence_params_t p = params_of(f, gnss_on_s);
+    s_eval.evaluated = true;
+    s_eval.d_m  = fence_signed_dist_m(f->pts, f->npts, lat, lng);
+    s_eval.step = fence_watch_step(&s_sm, s_eval.d_m, &p, CT_WATCH_CONFIRM_S, now);
+    s_last_fix_s = now;
+
+    const char *lab1 = fence_sm_label(&s_sm);
+    bool changed = strcmp(lab0, lab1) != 0;
+    if (changed || now - s_watch_log_s >= 10) {
+        s_watch_log_s = now;
+        ESP_LOGW(TAG, "警戒 %3.0f s（余量 %.0f m）：距边界 %+.1f m → %s%s%s%s",
+                 (double)gnss_on_s, (double)p.margin_m, s_eval.d_m, lab1,
+                 (s_sm.out_cnt || s_sm.in_cnt) ? "（确认中）" : "",
+                 s_eval.step.entered_alarm ? "【出界报警】" : "",
+                 s_eval.step.left_alarm ? "【已返回，报警解除】" : "");
     }
-    return s_eval;
+    after_step();
+    fence_eval_t r = s_eval;
+    UNLOCK();
+    return r;
+}
+
+float fence_run_margin_m(float gnss_on_s)
+{
+    return fence_margin_m(gnss_on_s < 0 ? 0.0f : gnss_on_s);
+}
+
+uint16_t fence_run_w_m(void)
+{
+    LOCK();
+    const char *src;
+    const ct_fence_t *f = ct_fence_effective(&src);
+    uint16_t w = f ? (f->w_m ? f->w_m : f->u_m) : 0;
+    UNLOCK();
+    return w;
+}
+
+static void watch_window(uint32_t now)
+{
+    if (s_watch_win_t0 == 0 || now - s_watch_win_t0 >= 3600) {
+        s_watch_win_t0 = now ? now : 1;
+        s_watch_used_s = 0;
+    }
+}
+
+void fence_run_watch_charge(uint32_t s)
+{
+    LOCK();
+    watch_window(ct_mono_s());
+    if (!(ct_fence_key() != 0 && s_sm.st == FENCE_ST_ALARM)) s_watch_used_s += s;
+    UNLOCK();
+}
+
+uint32_t fence_run_watch_left_s(void)
+{
+    LOCK();
+    watch_window(ct_mono_s());
+    uint32_t b = (uint32_t)CT_WATCH_BUDGET_MIN * 60U;
+    uint32_t left = s_watch_used_s >= b ? 0 : b - s_watch_used_s;
+    UNLOCK();
+    return left;
+}
+
+bool fence_run_want_watch(double d, float vbat)
+{
+    LOCK();
+    bool want = false;
+    const char *why = "";
+    const char *src;
+    const ct_fence_t *f = ct_fence_effective(&src);
+    int ph = fence_run_alarm_phase();
+    if (!f) {
+        why = "没有围栏";
+    } else if (ph == 1) {
+        want = true; why = "报警第一段";
+    } else if (ph >= 2) {
+        want = true; why = "报警第二 / 三段：一小段警戒";
+    } else {
+        uint16_t w = f->w_m ? f->w_m : f->u_m;
+        bool near = d < (double)w || s_sm.st == FENCE_ST_SUSPECT;
+        if (!near) {
+            why = "离边界远";
+        } else if (fence_run_watch_left_s() == 0) {
+            why = "这一小时的警戒预算用完了";
+        } else if (vbat > 0.0f && vbat < CT_WATCH_VBAT_MIN) {
+            why = "电池低";
+        } else {
+            want = true; why = d < 0 ? "在界外" : "在 W 以内";
+        }
+    }
+    if (f && (want || d < (double)(f->w_m ? f->w_m : f->u_m)))
+        ESP_LOGW(TAG, "距边界 %+.1f m，%s警戒（%s；预算剩 %lu s，电池 %.2f V）", d, want ? "进入" : "不进",
+                 why, (unsigned long)fence_run_watch_left_s(), (double)vbat);
+    UNLOCK();
+    return want;
+}
+
+void fence_run_set_watch(bool on)
+{
+    LOCK();
+    s_watch = on;
+    s_watch_log_s = 0;
+    if (!on) fence_sm_clear_counts(&s_sm);
+    UNLOCK();
+}
+
+bool fence_run_watching(void) { return s_watch; }
+
+bool fence_run_dist(double lat, double lng, double *d_out)
+{
+    LOCK();
+    const char *src;
+    const ct_fence_t *f = ct_fence_effective(&src);
+    if (f) *d_out = fence_signed_dist_m(f->pts, f->npts, lat, lng);
+    UNLOCK();
+    return f != NULL;
+}
+
+uint32_t fence_run_alarm_age_s(void)
+{
+    if (!fence_run_alarm()) return 0;
+    return ct_mono_s() - s_sm.alarm_t0;
+}
+
+int fence_run_alarm_phase(void)
+{
+    if (!fence_run_alarm()) return 0;
+    uint32_t age = fence_run_alarm_age_s();
+    if (age < (uint32_t)CT_ALARM_CONT_MIN * 60U) return 1;
+    if (age < (uint32_t)CT_ALARM_DUTY_MIN * 60U) return 2;
+    return 3;
+}
+
+uint32_t fence_run_sleep_cap_s(bool latched)
+{
+    LOCK();
+    uint32_t cap = 0;
+    const char *src;
+    const ct_fence_t *f = ct_fence_effective(&src);
+    switch (fence_run_alarm_phase()) {
+        case 1:
+        case 2:  /* 醒来进一小段警戒（最多 CT_ALARM_SEG_S），加上睡的时间凑成 CT_ALARM_DUTY_PERIOD_S 一轮 */
+            cap = CT_ALARM_DUTY_PERIOD_S > CT_ALARM_SEG_S + 10 ? CT_ALARM_DUTY_PERIOD_S - CT_ALARM_SEG_S : 10;
+            break;
+        case 3:  cap = CT_ALARM_LATE_FIX_S; break;
+        default:
+            /* 疑似出界、牛不动（长睡 A）：原来要等下一次走动 / 心跳才再看，
+             * 现在额外每 CT_SUSPECT_STILL_S 秒醒来定位一次，最多 CT_SUSPECT_STILL_MAX 次 */
+            if (f && s_sm.st == FENCE_ST_SUSPECT && !latched) {
+                if (s_susp_still_n < CT_SUSPECT_STILL_MAX) {
+                    s_susp_still_n++;
+                    cap = CT_SUSPECT_STILL_S;
+                    ESP_LOGI(TAG, "疑似出界、静止：%lu s 后再醒来定位（第 %u/%d 次）",
+                             (unsigned long)cap, s_susp_still_n, CT_SUSPECT_STILL_MAX);
+                } else {
+                    ESP_LOGI(TAG, "疑似出界、静止：额外定位已做满 %d 次，等走动 / 心跳", CT_SUSPECT_STILL_MAX);
+                }
+            } else {
+                s_susp_still_n = 0;
+            }
+            break;
+    }
+    UNLOCK();
+    return cap;
 }
 
 bool fence_run_need_fix(void)
 {
-    return ct_fence_key() != 0 && fence_sm_need_fix(&s_sm);
+    LOCK();
+    bool r = false;
+    if (ct_fence_key() == 0) goto out;
+    if (fence_sm_need_fix(&s_sm)) { r = true; goto out; }      /* 确认中 / 回来确认中 */
+    uint32_t since = ct_mono_s() - s_last_fix_s;
+    switch (fence_run_alarm_phase()) {
+        case 1:
+        case 2:  r = true; break;                              /* 每次醒来都定位（醒的间隔由 sleep cap 控制） */
+        case 3:  r = s_last_fix_s == 0 || since + 30 >= CT_ALARM_LATE_FIX_S; break;
+        default: break;
+    }
+out:
+    UNLOCK();
+    return r;
+}
+
+int fence_run_report_due(void)
+{
+    LOCK();
+    int r = 0;
+    if (ct_fence_key() != 0) {
+        uint8_t sent = s_post_valid ? s_post_code : s_rpt_code;   /* 已投递还没出结果的按已报算，不重复投 */
+        if (state_code() != sent) r = 1;
+        else if (fence_run_alarm() && ct_mono_s() - s_alarm_rpt_s >= CT_ALARM_RPT_S) r = 2;
+    }
+    UNLOCK();
+    return r;
+}
+
+uint8_t fence_run_state_code(void)
+{
+    LOCK();
+    uint8_t c = state_code();
+    UNLOCK();
+    return c;
+}
+
+void fence_run_note_posted(uint8_t code)
+{
+    LOCK();
+    s_post_valid = true;
+    s_post_code = code;
+    if (code) s_alarm_rpt_s = ct_mono_s();
+    UNLOCK();
+}
+
+void fence_run_note_reported_code(uint8_t code, bool ok)
+{
+    LOCK();
+    if (ok) {
+        s_rpt_code = code;
+        if (code && !s_post_valid) s_alarm_rpt_s = ct_mono_s();
+    }
+    if (s_post_valid && s_post_code == code) s_post_valid = false;   /* 失败了下一秒还会判到 due，重投 */
+    UNLOCK();
+}
+
+void fence_run_note_reported(void)
+{
+    fence_run_note_reported_code(fence_run_state_code(), true);
+}
+
+void fence_run_conn_blink(bool on)
+{
+    s_conn_blink = on;
+    if (!on) gpio_set_level(LED_CONN_PIN, 0);
 }
 
 bool fence_run_alarm(void)
 {
-    return ct_fence_key() != 0 && s_sm.st == FENCE_ST_ALARM;
+    LOCK();
+    bool r = ct_fence_key() != 0 && s_sm.st == FENCE_ST_ALARM;
+    UNLOCK();
+    return r;
 }
 
 void fence_run_add_json(cJSON *o)
 {
+    LOCK();
     const char *src;
     const ct_fence_t *f = ct_fence_effective(&src);
-    if (!f) return;
+    if (!f) { UNLOCK(); return; }
     cJSON *j = cJSON_AddObjectToObject(o, "fence");
-    cJSON_AddStringToObject(j, "st", fence_st_str((fence_st_t)s_sm.st));
+    cJSON_AddStringToObject(j, "st", fence_sm_label(&s_sm));
+    if (s_sm.st == FENCE_ST_ALARM) cJSON_AddNumberToObject(j, "alarm_s", ct_mono_s() - s_sm.alarm_t0);
     if (s_eval.evaluated) cJSON_AddNumberToObject(j, "d_m", round(s_eval.d_m * 10.0) / 10.0);
     cJSON_AddStringToObject(j, "src", src);
     cJSON_AddNumberToObject(j, "ver", f->ver);
+    if (s_watch) cJSON_AddBoolToObject(j, "watch", true);
+    UNLOCK();
 }
 
 /* ---------------- 报警期间的 light sleep ---------------- */

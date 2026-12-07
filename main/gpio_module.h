@@ -27,6 +27,8 @@ bool modem_is_powered(void);
 int  gnss_get_3dfix_level(void);
 int  gnss_get_geofence_level(void);
 int  gnss_get_jam_level(void);
+/* 充电检测（0.6.0）：1 = 接着充电器、正在充电，0 = 没在充电（没接 / 充满），-1 = 这个板子没开（CT_CHG_DET=0） */
+int  chg_det_read(void);
 
 // 电子围栏引脚安全状态（充电关闭、不触发）
 void fence_pins_safe_init(void);

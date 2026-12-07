@@ -70,6 +70,13 @@ void track_note_manual_report(uint32_t now_s);
 
 const char *track_report_str(track_report_t r);
 
+/* 警戒模式里（0.6.0）：本轮醒着期间要不要补报 motion / heartbeat（规则同 track_decide） */
+bool track_motion_report_due(uint32_t now_s);
+bool track_heartbeat_due(uint32_t now_s);
+/* 警戒里判到「有动作」：更新最近一次动作时间（still_min 用） */
+void track_note_motion(uint32_t now_s);
+int  track_still_min(uint32_t now_s);
+
 /* 进深睡前调用（上报做完之后，now_s 用那一刻的 ct_mono_s()）：决定这一觉怎么睡。
  * latched = 本轮醒来读到的锁存位（ti.latched）。
  *   CT_WAKE_EXT1=1：latched=0 → A 长睡（ext1 开，定时到下次心跳）

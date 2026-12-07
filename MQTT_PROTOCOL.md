@@ -1,6 +1,6 @@
 # Cattle Tracker — MQTT Protocol v1
 
-Status: **DRAFT v1.1** — 2026-12-02 (v1.1: geofence `fence` / `fence_ver` downlinks, `telemetry.fence`, `reason=fence`; firmware ≥ 0.5.0). v1.0 — 2026-11-20. For review by firmware (Yaozong) and backend.
+Status: **DRAFT v1.1** — 2026-12-07 (fw 0.6.0: watch mode, margin m(t), W splits near/safe, `fence.watch`, no 60 s minimum alarm, `returning` not reported on its own, extended fixes and `ext_s` removed, `bat.chg`). 2026-12-04 (fw 0.5.6: fence release rule B, `returning`, extended fixes `w_m` / `ext_s`, alarm-time tracking, `reason=alarm`, `gps.fix_s` / `gps.ext`, experiment `gap_s`). 2026-12-02 (v1.1: geofence `fence` / `fence_ver` downlinks, `telemetry.fence`, `reason=fence`; firmware ≥ 0.5.0). v1.0 — 2026-11-20. For review by firmware (Yaozong) and backend.
 Firmware branch: `p1-protocol`. Topic prefix: `ct/v1/`.
 
 This document is the contract between the collar firmware and any backend
@@ -121,23 +121,28 @@ acknowledgement of what the device is now running.
 | `ts_src` | string | `gnss` (from RMC date+time this cycle) · `net` (modem network time this cycle) · `rtc` (device clock, set by an earlier `gnss`/`net` sync and kept running through deep sleep) · `none` (never synced since power-on) |
 | `boot` | int | Power-on counter (NVS). Increments on every cold boot / reset, not on deep-sleep wake |
 | `seq` | int | Message counter within this `boot`, starts at 1. Dedup key = (`id`, `boot`, `seq`) |
-| `reason` | string | `motion` · `heartbeat` · `boot` (first report after power-on) · `manual` (IO0 double-click) · `fence` (alarm confirmed or cleared this round, §5.4) |
+| `reason` | string | `motion` · `heartbeat` · `boot` (first report after power-on) · `manual` (IO0 double-click) · `fence` (fence alarm entered or cleared, §5.4; before 0.6.0 also on `returning`) · `alarm` (fw ≥ 0.5.6: periodic position while alarming, every 5 min) |
 | `gps` | object \| `null` | `null` when no fix was obtained this cycle |
 | `gps.lat` / `gps.lng` | number | degrees |
 | `gps.alt` | number | metres above MSL (from GGA); omitted if unavailable |
 | `gps.spd_kmh` / `gps.hdg` | number | ground speed, course over ground (deg) |
 | `gps.hdop` / `gps.sats` | number / int | fix quality — backend should treat `hdop > 5` as unreliable |
-| `gps.epe` / `gps.epe_v` | number (m), optional | the module's own estimate of the horizontal / vertical error of this fix (`$PQTMEPE`, fw ≥ 0.4.3). Absent when the module gave none. Being validated against real error (2026-12) — do not rely on it yet |
+| `gps.epe` / `gps.epe_v` | number (m), optional | the module's own estimate of the horizontal / vertical error of this fix (`$PQTMEPE`, fw ≥ 0.4.3). Absent when the module gave none. **Not used for any decision**: in the 2026-11-30 ~ 12-03 tests it did not track the real error (night r = 0.19; morning only 0–11 % of fixes within EPE). Still reported; to be re-evaluated with another antenna / site / module firmware — this is not a permanent verdict |
 | `gps.ttff_s` | number | time from GNSS wake to fix this cycle; omitted for `manual` reports (position taken from the last fix, no wait) |
+| `gps.fix_s` | number, optional | fw ≥ 0.5.6: seconds after the GNSS wake at which the reported position was taken. For a quick fix it equals `ttff_s` (in practice 5–7 s); in watch mode (fw ≥ 0.6.0) it is the time since GNSS was switched on; fw 0.5.6 extended fixes used `ext_s`. Error shrinks with time after wake, so this is the best available hint of how far off the point may be |
+| `gps.ext` | bool, optional | fw 0.5.6 only: `true` = the position is the median of the last 10 s of an extended fix (§5.4), not the first quick fix |
 | `fix_fail` | bool | present and `true` only when a fix was attempted and timed out |
 | `bat.mv` / `bat.soc` | int | battery voltage (mV) / estimated state of charge (%) |
+| `bat.chg` | bool, optional | fw ≥ 0.6.0, boards with the charge-detect mod only: `true` = charger connected and charging. Absent on boards without the mod |
 | `act.event` | string | motion classification this cycle: `motion` · `still` · `doubt` |
 | `act.act_mg` | int | mean frame-to-frame acceleration delta over the 5 s window; `-1` = not sampled |
 | `act.still_min` | int | minutes since last `motion` classification |
 | `net.rssi` | int | dBm, from `AT+CSQ`; omitted if unknown |
 | `stim` | bool | effective stimulus permission on the device (§5.2) |
-| `fence` | object, optional | fw ≥ 0.5.0, present only when a fence is in effect: `{ "st": "alarm", "d_m": -42.3, "src": "all", "ver": 3 }` |
-| `fence.st` | string | `safe` (inside by > U) · `near` (inside by ≤ U) · `suspect` (outside by ≤ U, or by > U but not yet confirmed) · `alarm` (confirmed outside) · `none` (not evaluated since the fence changed) |
+| `fence` | object, optional | fw ≥ 0.5.0, present only when a fence is in effect: `{ "st": "alarm", "d_m": -42.3, "src": "all", "ver": 3, "alarm_s": 340 }` |
+| `fence.st` | string | `safe` (inside by > W; before 0.6.0: > U) · `near` (inside by ≤ W) · `suspect` (outside by ≤ U, or by > U but not yet confirmed) · `alarm` (confirmed outside) · `returning` (fw ≥ 0.5.6: alarming, but a fix is already back inside; waiting for confirmation) · `none` (not evaluated since the fence changed) |
+| `fence.watch` | bool, optional | fw ≥ 0.6.0: `true` = this report was built in watch mode (GNSS on, one decision per second) |
+| `fence.alarm_s` | int, optional | fw ≥ 0.5.6: seconds since the alarm started (only while `alarm` / `returning`) |
 | `fence.d_m` | number | distance of this round's fix to the boundary in metres, **positive inside**. Omitted when there was no accepted fix this round |
 | `fence.src` / `fence.ver` | string / int | whether the effective fence is the per-collar (`id`) or herd-wide (`all`) one, and its version |
 
@@ -271,7 +276,7 @@ The device ignores an empty payload on these topics.
 ```json
 { "ver": 3, "enabled": true,
   "poly": [[22.69983, 114.20135], [22.70012, 114.20201], [22.69950, 114.20230]],
-  "u_m": 30, "n_confirm": 2 }
+  "u_m": 30, "n_confirm": 2, "w_m": 50 }
 ```
 
 | Field | Default | Range | Meaning |
@@ -279,7 +284,9 @@ The device ignores an empty payload on these topics.
 | `enabled` | — | bool, required (unless `use`) | `false` = fence off |
 | `poly` | — | 3–32 `[lat, lng]` | WGS-84 degrees, first point not repeated. Required when `enabled: true` |
 | `u_m` | 30 | 10–200 | **position-error buffer U** (metres) |
-| `n_confirm` | 2 | 1–5 | consecutive fixes needed to confirm an exit; the same number clears an alarm |
+| `n_confirm` | 2 | 1–5 | consecutive fixes needed to confirm an exit; the same number of fixes back inside clears an alarm |
+| `w_m` | 50 | 0–500 | fw ≥ 0.5.6: **careful zone W** inside the line (metres). fw ≥ 0.6.0: d < W enters watch mode and is reported as `near`; 0 = use U instead |
+| `ext_s` | — | — | fw 0.5.6 only (extended fixes). fw ≥ 0.6.0 ignores it (not rejected) |
 | `use` | — | `"all"` only, `ct/v1/{id}/fence` only | follow the herd-wide fence (undo a per-collar setting) |
 
 Polygon checks (any failure rejects the whole message, reason in `status.err`):
@@ -295,33 +302,98 @@ no repeated neighbours (≥ 0.5 m), area ≥ 100 m², **not self-intersecting**.
   fix against the new fence immediately** and the result goes into the same round's telemetry
   (`reason = "fence"` if it enters an alarm) — no need to wait for the next fix.
 
-#### Decision (firmware)
+#### Decision (firmware ≥ 0.6.0, details in `FENCE_LOGIC.md`)
 
-d = distance from the fix to the polygon boundary, positive inside. Only accepted fixes count
+d = distance from the position to the polygon boundary, positive inside. Only accepted fixes count
 (not `fix_fail`, not a re-used old position).
 
-| Range | State | Action |
-|---|---|---|
-| d > U | `safe` | — |
-| 0 < d ≤ U | `near` | recorded only |
-| −U ≤ d ≤ 0 | `suspect` | nothing |
-| d < −U | `suspect`, count +1 | `n_confirm` in a row → `alarm` |
-| d < −2U | `alarm` | single fix confirms (fast path; factor 2 is hard-coded) |
-| in alarm, d > U | `alarm`, count +1 | `n_confirm` in a row → cleared, back to `safe` |
+**Two lines inside / outside.** U (`u_m`) is used only outside, as the snapshot buffer.
+W (`w_m`) is used only inside: it splits `near` from `safe` and triggers *watch mode*.
 
-- While `suspect`, or while an alarm is being cleared, the next wake **forces a fix** even
-  when no report is due; while the animal is moving that sleep is capped at `check_s`.
-  No extra wakes while it is still.
-- The round that enters or clears an alarm **reports immediately** with `reason = "fence"`.
-  Other decisions are only carried in normal reports (`telemetry.fence`).
-- The alarm state is kept in NVS and survives a reset.
+**Margin m(t).** The error of a fix shrinks the longer the GNSS has been on (rooftop test 2026-12-04:
+5 s → median 6.6 / max 13 m; 60 s → 3.1 / 11.8 m; 300 s → 3.6 / 5.7 m). Both exit and return use a
+margin chosen from the GNSS on-time of the fix:
+
+| GNSS on for | < 30 s | 30–60 s | 60–120 s | 120–240 s | ≥ 240 s |
+|---|---|---|---|---|---|
+| margin m | 12 m | 10 m | 8 m | 6 m | 3 m |
+
+| State | Meaning |
+|---|---|
+| `safe` | d > W |
+| `near` | 0 < d ≤ W |
+| `suspect` | outside but not confirmed |
+| `alarm` | confirmed outside |
+| `returning` | alarming, already counting back inside (shown only if a report happens to catch it) |
+
+**Watch mode** (one decision per second, position = median of the good fixes of the last 3 s):
+
+| Condition | Result |
+|---|---|
+| 3 s in a row d < −m | `alarm` |
+| d < −U | `alarm` immediately |
+| alarming, 3 s in a row d > +m | cleared |
+| alarming, d > +U | cleared immediately |
+| −m ≤ d ≤ +m | counters reset; state kept (hysteresis: no flapping on the line) |
+
+**Snapshot** (normal motion-driven fixes; m from the fix's own on-time):
+
+| Condition | Result |
+|---|---|
+| d < −U, `n_confirm` fixes in a row | `alarm` |
+| d < −2U | `alarm` (single fix) |
+| alarming, d > m, `n_confirm` fixes in a row | cleared |
+| alarming, d > U | cleared (single fix) |
+
+There is no minimum alarm duration any more (0.5.6 held an alarm for at least 60 s).
+
+#### Watch mode (fw ≥ 0.6.0)
+
+Entered right after a quick fix when **d < W or outside** (always while alarming),
+as long as this hour's watch budget (30 min, not charged while alarming) is left and the battery
+is ≥ 3.50 V. The quick fix itself is not used for the decision. GNSS stays on and the MCU stays awake.
+
+Leaves watch mode (when not alarming) on any of: 10 s in a row with d > W + m; still for 120 s
+(accelerometer); budget used up; 60 s without a good fix; fence removed.
+When the budget is used up or the battery is low, the quick fix alone is used (snapshot rules).
+The 0.5.6 extended fix (`ext_s`, at most N per hour) no longer exists.
+
+While suspect and still (snapshot mode), the collar wakes every 2 min for an extra fix, at most 3 times.
+
+Reports are sent by a background task, so decisions and the alarm output never wait for LTE.
+Only the latest pending report is kept (a newer one replaces one that has not started yet).
+
+| When | `reason` |
+|---|---|
+| alarm entered / cleared | `fence` |
+| every 5 min while alarming | `alarm` |
+| in watch mode, moving and `motion_min_s` due | `motion` |
+| heartbeat due | `heartbeat` |
+
+A report built in watch mode carries `fence.watch = true`; `gps.fix_s` is the GNSS on-time.
+
+- The alarm state is kept in NVS and survives a reset (the alarm timer restarts).
+
+#### Alarm-time tracking
+
+| Time since alarm started | GNSS | Decisions |
+|---|---|---|
+| 0–20 min | watch mode (on continuously, MCU awake) | every second |
+| 20 min – 2 h | wake every 2 min, quick fix, then watch for up to 60 s | every second during the 60 s |
+| > 2 h | normal motion-driven fixes + a forced wake every 10 min, each followed by up to 60 s of watch | every second during the 60 s |
+
+If the animal comes back during a 60 s watch, the alarm clears and the collar stays in watch mode under
+the normal (not alarming) rules; otherwise it sleeps until the next round.
+
+Heartbeats continue.
 
 #### Alarm output (firmware 0.5.0)
 
 - No stimulus; `stim` permission is not consulted.
 - CONN_LED (IO45) blinks; ESP_LED (IO46) is on 1 s / off 2 s, standing in for a future active buzzer.
 - While alarming the device uses light sleep instead of deep sleep (~0.3 mA + LED current);
-  it returns to deep sleep when the alarm clears.
+  it returns to deep sleep when the alarm clears. During the first 20 min (watch mode)
+  it stays awake with GNSS on (to be measured: roughly 50–70 mA).
 
 ### 5.5 `diag` — GNSS diagnostic (test phase only)
 
@@ -371,6 +443,54 @@ A one-shot command, not a setting. `minutes`: 1 – 60.
 | `cn0_top4_off/on` | mean C/N0 of the 4 strongest satellites, EG800 off / on (dB-Hz) |
 | `sats_avg`, `sats_view` | mean satellites used (GGA); most satellites tracked at once per constellation |
 | `snap_epe_m`, `epe_60s_m`, `epe_300s_m`, `epe_ref_m`, `n_epe` | fw ≥ 0.4.3: the module's estimated horizontal error (`$PQTMEPE`) at the same moments as `snap_err_m` / `err_60s_m` / `err_300s_m`, its median inside the reference window, and how many epochs carried an EPE. Compare against the real errors to see whether EPE can be trusted |
+
+#### 5.5.1 Constellation experiment (`mode: "exp"`, fw ≥ 0.5.5)
+
+```json
+{ "ver": 7, "mode": "exp", "setups": ["A", "B"], "cycles": 5, "gap_s": 60 }
+```
+
+Compares constellation settings (`CFG-NAVSAT` mask) under the real wake pattern.
+`setups`: 1–3 different of
+
+| id | mask | systems |
+|---|---|---|
+| `A` | `0x4075` | GPS + BeiDou B1I/B1C + Galileo + QZSS + SBAS (module default) |
+| `B` | `0x4065` | A without Galileo |
+| `C` | `0x4055` | A without QZSS |
+| `D` | `0x4045` | GPS + BeiDou + SBAS |
+
+`cycles`: 3–10 (default 5). `gap_s`: 60–1800 (default 60, fw ≥ 0.5.6) — how long the module sleeps in Backup
+before each wake; use 600 / 1800 to see convergence after long sleeps like real operation. Flow, EG800 off throughout:
+reference 15 min with the first setup (median of the last 5 min) → for each round, for each setup:
+set the mask → run 90 s → Backup `gap_s` → RESET wake → record 305 s.
+Each switch is saved to the module's flash (CFG-CFG; fw ≥ 0.5.6 — a mask changed without saving reverts
+after Backup + RESET). At the end the default 0x4075 is restored and saved. The firmware also checks the mask
+on every cold boot and restores 0x4075 if it differs (fw ≥ 0.5.6).
+Duration ≈ 15 + n_setups × cycles × (6.7 + gap_s / 60) min (A+B × 5, gap 60 s ≈ 92 min; A × 5, gap 600 s ≈ 98 min). Overwrites the last diagnostic in flash.
+
+`status.diag` while running: `{ "mode": "exp", "state": "running", "ver", "min", "cycles", "gap_s", "plan": "AB", "start" }`.
+The summary also carries `gap_s`.
+After:
+
+```json
+"diag": { "mode": "exp", "state": "done", "ver": 7, "min": 92, "cycles": 5, "start": 1796020000,
+          "end": "ok", "dur_s": 5520, "n_wakes": 10, "ref_n": 300, "cep50_m": 1.2,
+          "ref_lat": 22.699828, "ref_lng": 114.201474, "marks": [5, 10, 30, 60, 120, 300],
+          "setups": [ { "id": "A", "mask": 16501, "n": 5, "mask_ok": 5,
+                        "err": [[4.8, 21.6, 5], [4.1, 12.0, 5], …],
+                        "ttff_s": 2.1, "sbas": [3, 48],
+                        "used": { "gps": 9.5, "gal": 0.4, "bds": 0.0, "qzss": 2.8 } }, … ] }
+```
+
+| field | meaning |
+|---|---|
+| `err[k]` | at `marks[k]` s after RESET: [median, worst, wakes with a fix] distance from the reference (m) |
+| `mask_ok` | wakes where the module already had this setting at the moment it woke. When it did not, the firmware set it again right away, so the recorded 300 s still used the right setting; only the first 1–2 s differ (and newly enabled systems need tens of seconds to be tracked) |
+| `sbas` | [wakes that reached fix quality 2 within 5 min, median seconds] |
+| `used` | mean satellites used 3–30 s after wake per system |
+
+Raw log over USB: `R` lines (one per wake) and `X` lines (one per epoch), see `diag_dump.py`.
 
 ---
 

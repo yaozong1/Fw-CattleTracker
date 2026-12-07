@@ -176,7 +176,16 @@
 #define GNSS_GEOFENCE_PIN 3          // IO3  <- GEOFENCE
 #endif
 #ifndef GNSS_JAMIND_PIN
-#define GNSS_JAMIND_PIN 4            // IO4  <- JAM_IND
+#define GNSS_JAMIND_PIN 4            // IO4  <- JAM_IND（0.6.0 起改作充电检测，见 CHG_DET_PIN）
+#endif
+/* 充电检测（0.6.0）：拆掉 R50（JAM_IND 0Ω），IO4 经肖特基接 CN3163 ~CHRG（7 脚，开漏，充电中拉低）。
+ * 读的时候才开内部上拉（约 45 kΩ），读完关掉：充电中 IO4 = 低，其他 = 高。
+ * 没改板的项圈 IO4 还连着 GNSS JAM_IND，读数没有意义：这种板子把 CT_CHG_DET 设成 0。 */
+#ifndef CT_CHG_DET
+#define CT_CHG_DET 1
+#endif
+#ifndef CHG_DET_PIN
+#define CHG_DET_PIN 4
 #endif
 
 // 兼容旧命名
@@ -812,7 +821,7 @@
  * 业务代码通过 ct_cfg() 取值，不直接用这些宏。
  * ========================================================================== */
 #ifndef CT_FW_VERSION
-#define CT_FW_VERSION "0.5.4-p1"
+#define CT_FW_VERSION "0.6.0-p1"
 #endif
 
 /* ---- 深睡唤醒方式 ----
@@ -897,6 +906,70 @@
 #endif
 #define CT_FENCE_N_MIN 1
 #define CT_FENCE_N_MAX 5
+/* ---- 警戒区 W（0.6.0：只用来进警戒模式、区分 near / safe）----
+ * 0.5.6 的延长定位（ext_s、每小时次数）0.6.0 起去掉。下行里的 ext_s 收到也忽略（不报错）。 */
+#ifndef CT_FENCE_W_DEF
+#define CT_FENCE_W_DEF 50             // 线内警戒区（米）；0 = 用 U 代替
+#endif
+#define CT_FENCE_W_MAX 500
+/* ---- 报警期间的定位节奏（按报警持续时间分三段，0.6.0）----
+ *   0 ~ CT_ALARM_CONT_MIN 分钟：警戒模式（GNSS 一直开，每秒判一次，见下面 CT_WATCH_*）
+ *   之后 ~ CT_ALARM_DUTY_MIN 分钟：每 CT_ALARM_DUTY_PERIOD_S 秒醒一次，进一小段警戒（最多 CT_ALARM_SEG_S 秒）
+ *   再之后：走动照常；另外每 CT_ALARM_LATE_FIX_S 秒强制定位一次，同样进一小段警戒
+ * 一小段警戒里回来就解除（之后按不在报警的规则继续警戒）；到时间还在报警就再睡。
+ * 上报：进入报警 / 解除立刻报；其余每 CT_ALARM_RPT_S 秒报一次位置（reason "alarm"）。 */
+/* ---- 警戒模式（0.6.0，FENCE_LOGIC.md）----
+ * 定位落在 W 以内、界外、或报警第一段：GNSS 不关，ESP32 不睡，每秒用最近 CT_WATCH_CONFIRM_S 秒
+ * 合格点的中位位置判一次；出界 / 回来都要连续 CT_WATCH_CONFIRM_S 秒越过余量 m（随 GNSS 开机时长收敛）。
+ * 上报交给后台上报任务，不打断判定。不在报警时满足任一就退出：
+ *   d > W + m 持续 CT_WATCH_DEEP_S 秒 / 静止 CT_WATCH_STILL_S 秒 / 预算用完 / CT_WATCH_NOFIX_S 秒没有合格定位 / 围栏关了 */
+#ifndef CT_WATCH_CONFIRM_S
+#define CT_WATCH_CONFIRM_S 3
+#endif
+#ifndef CT_WATCH_STILL_S
+#define CT_WATCH_STILL_S 120
+#endif
+#ifndef CT_WATCH_BUDGET_MIN
+#define CT_WATCH_BUDGET_MIN 30        // 每小时最多警戒几分钟（报警期间不计）
+#endif
+#ifndef CT_WATCH_VBAT_MIN
+#define CT_WATCH_VBAT_MIN 3.50f       // 电池低于这个不进警戒（报警期间不看）
+#endif
+#ifndef CT_WATCH_DEEP_S
+#define CT_WATCH_DEEP_S 10
+#endif
+#ifndef CT_WATCH_NOFIX_S
+#define CT_WATCH_NOFIX_S 60
+#endif
+#ifndef CT_WATCH_FLUSH_S
+#define CT_WATCH_FLUSH_S 120          // 退出前最多等后台上报做完
+#endif
+/* 疑似出界 + 静止：额外每 CT_SUSPECT_STILL_S 秒醒来定位一次，最多 CT_SUSPECT_STILL_MAX 次 */
+#ifndef CT_SUSPECT_STILL_S
+#define CT_SUSPECT_STILL_S 120
+#endif
+#ifndef CT_SUSPECT_STILL_MAX
+#define CT_SUSPECT_STILL_MAX 3
+#endif
+
+#ifndef CT_ALARM_CONT_MIN
+#define CT_ALARM_CONT_MIN 20
+#endif
+#ifndef CT_ALARM_DUTY_MIN
+#define CT_ALARM_DUTY_MIN 120
+#endif
+#ifndef CT_ALARM_DUTY_PERIOD_S
+#define CT_ALARM_DUTY_PERIOD_S 120
+#endif
+#ifndef CT_ALARM_SEG_S
+#define CT_ALARM_SEG_S 60             // 报警第二、三段每次醒来警戒多久（秒）
+#endif
+#ifndef CT_ALARM_LATE_FIX_S
+#define CT_ALARM_LATE_FIX_S 600
+#endif
+#ifndef CT_ALARM_RPT_S
+#define CT_ALARM_RPT_S 300
+#endif
 
 #ifndef CT_ALARM_CONN_PERIOD_MS
 #define CT_ALARM_CONN_PERIOD_MS 1000
@@ -927,6 +1000,29 @@
 #ifndef CT_GNSS_DIAG
 #define CT_GNSS_DIAG 1
 #endif
+/* ---- GNSS 星座对比实验（diag 下行 mode = "exp"，2026-12-04）----
+ * 参考：配置 1 连续跟踪 CT_EXP_REF_S，取最后 5 分钟中位位置。
+ * 每轮对每个配置：切换 → 运行 CT_EXP_SETTLE_S → Backup CT_EXP_GAP_S → RESET 唤醒 → 记录 CT_EXP_OBS_S。
+ * 配置字母（CFG-NAVSAT 掩码）：
+ *   A 0x4075 GPS+Galileo+北斗(B1I+B1C)+QZSS+SBAS（模组出厂）  B 0x4065 关 Galileo
+ *   C 0x4055 关 QZSS                                            D 0x4045 GPS+北斗+SBAS */
+#define CT_EXP_REF_S       900
+#define CT_EXP_SETTLE_S    90
+#define CT_EXP_GAP_S       60     // 默认值；下行 gap_s 可改（0.5.6），用来测睡久了再醒的收敛
+#define CT_EXP_GAP_MIN     60
+#define CT_EXP_GAP_MAX     1800
+#define CT_EXP_OBS_S       300
+/* 模组星座设置的出厂 / 我们要求的值（CFG-NAVSAT）：GPS + 北斗 B1I/B1C + Galileo + QZSS + SBAS。
+ * 2026-12-04 天台实验：开 Galileo 比关掉准（60 s 中位 1.9 vs 4.0 m）。
+ * 冷启动时检查一次，不是这个值就改回来并 CFG-CFG 存进模组 Flash（运行中改了不存，睡一觉醒来会变回去） */
+#ifndef CT_GNSS_NAVSAT_DEF
+#define CT_GNSS_NAVSAT_DEF 0x4075
+#endif
+
+#define CT_EXP_CYCLES_MIN  3
+#define CT_EXP_CYCLES_MAX  10
+#define CT_EXP_CYCLES_DEF  5
+
 #ifndef CT_DIAG_MIN_MAX
 #define CT_DIAG_MIN_MAX 60            // 下发分钟数上限
 #endif

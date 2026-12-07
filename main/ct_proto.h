@@ -17,7 +17,8 @@ typedef enum {
     CT_REASON_MOTION,
     CT_REASON_HEARTBEAT,
     CT_REASON_MANUAL,
-    CT_REASON_FENCE,          /* 本轮确认出界 / 解除报警（协议 v1.1） */
+    CT_REASON_FENCE,          /* 围栏状态变了：出界报警 / 开始回来（returning）/ 解除（协议 v1.1） */
+    CT_REASON_ALARM,          /* 报警期间的定期位置（0.5.6，默认每 5 min） */
 } ct_reason_t;
 
 typedef struct {
@@ -31,6 +32,8 @@ typedef struct {
     int         still_min;    /* -1 = 开机以来还没判定过 motion，不带这个字段 */
     float       vbat;         /* 伏，模组上电前的空载读数 */
     uint32_t    fix_mono_s;   /* fix_ok 时：拿到这个定位的时刻（ct_mono_s）。换围栏时用它重判，太旧就不用 */
+    float       fix_s;        /* 0.5.6：上报的这个点是 GNSS 唤醒后第几秒的，< 0 = 不带 */
+    bool        ext;          /* 0.5.6：这个点是延长定位（最后几秒的中位位置） */
 } ct_report_t;
 
 /* ---- 时间 ----

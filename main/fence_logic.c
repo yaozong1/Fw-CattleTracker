@@ -108,46 +108,106 @@ double fence_signed_dist_m(const fence_pt_t *p, int n, double lat, double lng)
     return inside ? dmin : -dmin;
 }
 
-static fence_st_t zone(double d, uint16_t u)
+float fence_margin_m(float t)
 {
-    if (d > u)    return FENCE_ST_SAFE;
+    if (t < FENCE_MARGIN_T1_S) return FENCE_MARGIN_M0;
+    if (t < FENCE_MARGIN_T2_S) return FENCE_MARGIN_M1;
+    if (t < FENCE_MARGIN_T3_S) return FENCE_MARGIN_M2;
+    if (t < FENCE_MARGIN_T4_S) return FENCE_MARGIN_M3;
+    return FENCE_MARGIN_M4;
+}
+
+/* 不在报警时，按距离分区（W 管围栏内；W = 0 时退回用 U） */
+static fence_st_t zone(double d, const fence_params_t *p)
+{
+    double w = p->w_m ? p->w_m : p->u_m;
+    if (d > w)    return FENCE_ST_SAFE;
     if (d > 0)    return FENCE_ST_NEAR;
     return FENCE_ST_SUSPECT;
 }
 
-fence_step_t fence_sm_step(fence_sm_t *sm, double d, uint16_t u, uint8_t n)
+void fence_sm_clear_counts(fence_sm_t *sm)
+{
+    sm->out_cnt = 0;
+    sm->in_cnt = 0;
+}
+
+static void enter_alarm(fence_sm_t *sm, fence_step_t *r, uint32_t now_s)
+{
+    sm->out_cnt = 0;
+    sm->in_cnt = 0;
+    sm->st = FENCE_ST_ALARM;
+    sm->alarm_t0 = now_s;
+    r->entered_alarm = true;
+}
+
+static void leave_alarm(fence_sm_t *sm, fence_step_t *r, double d, const fence_params_t *p)
+{
+    sm->out_cnt = 0;
+    sm->in_cnt = 0;
+    sm->st = zone(d, p);
+    r->left_alarm = true;
+}
+
+fence_step_t fence_sm_step(fence_sm_t *sm, double d, const fence_params_t *p, uint32_t now_s)
 {
     fence_step_t r = { .before = (fence_st_t)sm->st };
-    if (n < 1) n = 1;
+    uint8_t n = p->n_confirm < 1 ? 1 : p->n_confirm;
+    double u = p->u_m, m = p->margin_m;
 
     if (sm->st == FENCE_ST_ALARM) {
         sm->out_cnt = 0;
         if (d > u) {
-            if (++sm->in_cnt >= n) {
-                sm->in_cnt = 0;
-                sm->st = FENCE_ST_SAFE;
-                r.left_alarm = true;
-            }
+            leave_alarm(sm, &r, d, p);                     /* 快速通道：一个点深入超过 U */
+        } else if (d > m) {
+            if (sm->in_cnt < 255) sm->in_cnt++;
+            if (sm->in_cnt >= n) leave_alarm(sm, &r, d, p);
         } else {
-            sm->in_cnt = 0;            /* 没有连续回到界内 U 以外，重新数 */
+            sm->in_cnt = 0;                                /* 分不清 / 还在外面：重新数 */
         }
     } else {
         sm->in_cnt = 0;
         if (d < -(double)FENCE_FAST_FACTOR * u) {
-            sm->out_cnt = 0;
-            sm->st = FENCE_ST_ALARM;
-            r.entered_alarm = true;
-        } else if (d < -(double)u) {
-            if (++sm->out_cnt >= n) {
-                sm->out_cnt = 0;
-                sm->st = FENCE_ST_ALARM;
-                r.entered_alarm = true;
-            } else {
-                sm->st = FENCE_ST_SUSPECT;
-            }
+            enter_alarm(sm, &r, now_s);
+        } else if (d < -u) {
+            if (++sm->out_cnt >= n) enter_alarm(sm, &r, now_s);
+            else                    sm->st = FENCE_ST_SUSPECT;
         } else {
-            sm->out_cnt = 0;           /* 落在 [-U, +∞)：出界的连续性断了 */
-            sm->st = zone(d, u);
+            sm->out_cnt = 0;
+            sm->st = zone(d, p);
+        }
+    }
+    r.after = (fence_st_t)sm->st;
+    return r;
+}
+
+fence_step_t fence_watch_step(fence_sm_t *sm, double d, const fence_params_t *p, uint8_t confirm_s, uint32_t now_s)
+{
+    fence_step_t r = { .before = (fence_st_t)sm->st };
+    if (confirm_s < 1) confirm_s = 1;
+    double u = p->u_m, m = p->margin_m;
+
+    if (sm->st == FENCE_ST_ALARM) {
+        sm->out_cnt = 0;
+        if (d > u) {
+            leave_alarm(sm, &r, d, p);
+        } else if (d > m) {
+            if (sm->in_cnt < 255) sm->in_cnt++;
+            if (sm->in_cnt >= confirm_s) leave_alarm(sm, &r, d, p);
+        } else {
+            sm->in_cnt = 0;
+        }
+    } else {
+        sm->in_cnt = 0;
+        if (d < -u) {
+            enter_alarm(sm, &r, now_s);
+        } else if (d < -m) {
+            if (sm->out_cnt < 255) sm->out_cnt++;
+            if (sm->out_cnt >= confirm_s) enter_alarm(sm, &r, now_s);
+            else                          sm->st = FENCE_ST_SUSPECT;
+        } else {
+            sm->out_cnt = 0;
+            sm->st = zone(d, p);
         }
     }
     r.after = (fence_st_t)sm->st;
@@ -168,4 +228,10 @@ const char *fence_st_str(fence_st_t st)
         case FENCE_ST_ALARM:   return "alarm";
         default:               return "none";
     }
+}
+
+const char *fence_sm_label(const fence_sm_t *sm)
+{
+    if (sm->st == FENCE_ST_ALARM && sm->in_cnt > 0) return "returning";
+    return fence_st_str((fence_st_t)sm->st);
 }

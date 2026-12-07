@@ -109,6 +109,10 @@ bool motion_arm_for_sleep(void);
  * I2C 读失败时返回 true —— 往保守方向判，宁可多采一次样。 */
 bool motion_read_and_clear_latch(void);
 
+/* 醒着时轮询（0.6.0 警戒模式）：先 motion_arm_for_sleep() 布防，之后每隔几秒调一次。
+ * 读 INT1_SRC（读完锁存自动清掉），返回这段时间动过没有。不打日志；读失败按「动过」 */
+bool motion_poll_latch(void);
+
 /* 醒着时调用：采样 window_ms，返回【活动占比】0~100（%）——
  * 窗口内 |‖a‖ − 1g| 超过 MOTION_EVENT_TH_MG 的样本比例。
  * 这是「有动作」的主判据：持续运动占比高，瞬态动作占比低。

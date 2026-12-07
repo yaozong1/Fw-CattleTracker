@@ -1,3 +1,4 @@
+#include "esp_rom_sys.h"
 #include "gpio_module.h"
 #include "hardware_config.h"
 #include "driver/gpio.h"
@@ -301,6 +302,21 @@ bool modem_is_powered(void)
 int gnss_get_3dfix_level(void)    { return gpio_get_level(GNSS_3DFIX_PIN); }
 int gnss_get_geofence_level(void) { return gpio_get_level(GNSS_GEOFENCE_PIN); }
 int gnss_get_jam_level(void)      { return gpio_get_level(GNSS_JAMIND_PIN); }
+
+/* 充电检测（0.6.0，hardware_config.h CHG_DET_PIN）：读的时候才开内部上拉，读完关掉（深睡不漏电） */
+int chg_det_read(void)
+{
+#if CT_CHG_DET
+    gpio_set_direction(CHG_DET_PIN, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(CHG_DET_PIN, GPIO_PULLUP_ONLY);
+    esp_rom_delay_us(300);
+    int lvl = gpio_get_level(CHG_DET_PIN);
+    gpio_set_pull_mode(CHG_DET_PIN, GPIO_FLOATING);
+    return lvl == 0 ? 1 : 0;
+#else
+    return -1;
+#endif
+}
 
 /* ============ LED / 按键 ============ */
 void led_set(int led_pin, bool state)

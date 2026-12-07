@@ -111,6 +111,15 @@ bool gnss_enable_ephemeris_save(void);
 void gnss_send_ubx(uint8_t cls, uint8_t id, const uint8_t* payload, uint16_t len);
 void gnss_send_quectel_bin(uint8_t cls, uint8_t id, const uint8_t* payload, uint16_t len);
 
+/* 星座设置 CFG-NAVSAT（掩码：bit0 GPS, bit1 GLONASS, bit2 北斗 B1I, bit4 Galileo, bit5 QZSS,
+ * bit6 SBAS, bit14 北斗 B1C）。只改模组内存，不存 Flash。gnss_task 必须在跑 */
+bool gnss_navsat_get(uint32_t *mask, uint32_t timeout_ms);
+bool gnss_navsat_set(uint32_t mask);
+bool gnss_navsat_get_retry(uint32_t *mask, int tries);   /* 读不到隔 1 s 重试 */
+bool gnss_cfg_save(void);                               /* CFG-CFG：所有设置存进模组 Flash */
+bool gnss_navsat_set_save(uint32_t mask);               /* 设星座 + 保存 */
+void gnss_navsat_ensure(uint32_t want);                 /* 冷启动检查：不对就改回来并保存 */
+
 // GNSS低功耗管理
 bool gnss_enter_standby2(void);
 

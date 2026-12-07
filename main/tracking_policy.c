@@ -152,6 +152,27 @@ void track_note_report(track_report_t r, uint32_t now_s)
     }
 }
 
+bool track_motion_report_due(uint32_t now_s)
+{
+    return !s_have_motion_rpt || (now_s - s_last_motion_rpt_s) >= ct_cfg()->motion_min_s;
+}
+
+bool track_heartbeat_due(uint32_t now_s)
+{
+    return !s_have_report || (now_s - s_last_report_s) >= (uint32_t)ct_cfg()->heartbeat_min * 60U;
+}
+
+void track_note_motion(uint32_t now_s)
+{
+    s_have_motion   = 1;
+    s_last_motion_s = now_s;
+}
+
+int track_still_min(uint32_t now_s)
+{
+    return s_have_motion ? (int)((now_s - s_last_motion_s) / 60U) : -1;
+}
+
 void track_note_manual_report(uint32_t now_s)
 {
     s_have_report   = 1;

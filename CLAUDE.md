@@ -57,6 +57,46 @@ ESP32-S3 牛羊项圈：GNSS 定位 + LTE 上报 + 电子围栏高压块。
   出货时 `CT_GNSS_DIAG=0` 连同诊断一起去掉。
 - **0.5.4-p1（12-03 晚）**：透传里电脑发 `ESC ESC "CTRST" CR` → 固件给 RESET_N 120 ms 脉冲。`gnss_console.py --exp` 默认用
   「CFG-SLEEP Backup → 等 --gap 秒 → RESET 唤醒」做每次唤醒，和项圈平时一样（`--wake hot` 改回软件热启动）。
+- **0.6.0-p1（12-07，编译 + 主机测试通过，未上板）**：围栏警戒模式 + 充电检测。设计见 `FENCE_LOGIC.md`。
+  起因：12-06 现场 0.5.6 在边界附近反应慢（每轮只出一个点、两点间隔约 2.3 min；回来 5 min 才解除；17:00 用 5 s 快速点误报）。
+  - 定位只剩两种：**快照**（只用快速定位点）和**警戒模式**（GNSS 不关、MCU 不睡，每秒用最近 3 s 中位判一次）。
+    0.5.6 的延长定位（`ext_s`、每小时次数）**整个去掉**，下行 `ext_s` 收到忽略。
+  - 快速定位后 d < W 或在线外 → 进警戒（预算 30 min/h、电池 ≥ 3.50 V；报警期间不看这两条）。
+  - 余量 m(t)（GNSS 开机 12/10/8/6/3 m）：警戒中出界 / 回来都要连续 3 s 越过 ±m，±U 快速通道（`fence_watch_step`）；
+    快照回来要 d > m（以前 d > 0）。`fence_sm_step(sm, d, &params, now)`，`fence_params_t`
+  - 去掉 60 s 最短报警；near / safe 用 W 分（以前用 U）；returning 不单独上报
+  - 退出警戒（不在报警）：d > W+m 持续 10 s / 静止 120 s（`motion_poll_latch`）/ 预算用完 / 60 s 无合格点 / 围栏关了
+  - 报警：0~20 min 一直警戒；20 min~2 h 每 2 min 醒来警戒一小段（`CT_ALARM_SEG_S` 60 s）；2 h 后走动照常 + 每 10 min 醒来警戒一小段
+  - 上报改后台任务 `uploader`（一个槽，新的覆盖没开始发的；发完关模组）；`fence_run_note_posted` 防重复投递
+  - `ct_fence_lock()` 递归锁：下行换围栏（上报任务里）和每秒判定并发
+  - 疑似出界 + 静止：每 2 min 醒来补定位，最多 3 次
+  - telemetry `fence.watch = true`；`gps.fix_s` = GNSS 开机秒数；`bat.chg`（充电检测，见下）
+  - 充电检测：拆 R50，IO4 经肖特基接 CN3163 ~CHRG；读时才开内部上拉（`chg_det_read()`）。没改板的项圈编译时 `CT_CHG_DET=0`。
+    **待验证**没接充电器时会不会误读成「在充电」
+  - 警戒路径这一轮不跑 GNSS 诊断（下一次普通上报再跑）
+- **0.5.6-p1（12-04，编译 + 主机测试通过，未上板）**：电子围栏交互。依据见下面 12-03 实验和 11-30 / 12-01 诊断。
+  - 解除改方案 B：报警中连续 `n_confirm` 个点 d > 0，或单点 d > U → 解除；报警开始 60 s 内不解除（`FENCE_MIN_ALARM_S`）。
+    已有点回到线内、还没解除 → 对外 `fence.st = "returning"`（内部仍是 alarm，`in_cnt > 0`）。`fence_sm_step()` 多了 now_s 参数。
+  - 两段式延长定位（`mqtt_module.c` 的 `extend_fix()`）：快速定位后 d < `w_m`（或在线外 / 确认中 / 报警中）→ GNSS 开到唤醒后第
+    `ext_s` 秒，用最后 10 秒合格点的中位位置。`w_m` 50 / `ext_s` 60 随 fence 下行可改（NVS 里旧围栏补默认值）；只是靠近边界时每小时最多 12 次。
+  - 报警期间三段（`CT_ALARM_*`）：0~20 min GNSS 一直开、MCU 不睡、每 10 s 判一次（`alarm_continuous_run()`）；
+    20 min~2 h 每 2 min 醒一次做延长定位；2 h 后走动照常 + 每 10 min 强制定位。修了「报警中还没有点回来时不会强制定位」。
+  - 上报：状态变化（alarm / returning / 解除）立刻报 `reason=fence`；报警中每 5 min 报一次 `reason=alarm`。
+  - telemetry：`gps.fix_s`（第几秒的点）、`gps.ext`、`fence.alarm_s`。
+  - 星座实验加 `gap_s`（60~1800 s），测睡久了再醒的收敛。
+  - 「定位前最少等 5 s」不做：现在的质量门槛（连续 3 秒合格）实际取点就在第 5~7 s。
+  - EPE：不用于判断，文档注明是基于目前数据，不是永久否定。
+  - **上板要验证**：报警 / returning / 解除全流程；连续定位 20 min 的电流（MCU 醒着，估计 50~70 mA）；延长定位日志；
+    `tools/fence_hosttest.c` 新用例全过。
+  - 12-04 天台星座实验后加的：冷启动时检查模组星座设置（`gnss_navsat_ensure`），不是 0x4075 就改回来并 CFG-CFG 保存；
+    实验开头读设置失败重试 3 次；实验里每次切换都保存（只改不存的话 Backup + RESET 醒来会变回上一次的值，10 次全是这样），
+    结束恢复成 0x4075 并保存。实验结论：遮挡环境下开 Galileo 更准（60 s 中位 1.9 vs 4.0 m），不关。
+  - 未完成事项统一放在 `TODO.md`。
+- **0.5.5-p1（12-04）**：星座对比实验做进固件（diag 下行 `{"mode":"exp","setups":["A","B"],"cycles":5}`，协议 §5.5.1），
+  不用接电脑：FleetManager Cattle 页 GNSS diagnostic → Constellation experiment。参考 15 min，之后每轮每个配置
+  「切换 → 运行 90 s → Backup 60 s → RESET 唤醒 → 记录 305 s」，EG800 全程断电，结束恢复实验前的星座设置、发汇总 status。
+  配置 A 0x4075（默认）/ B 无 Galileo / C 无 QZSS / D GPS+北斗，在 `hardware_config.h` 的 `CT_EXP_*`。
+  `gnss_module.c` 加了 `gnss_navsat_get/set`（CFG-NAVSAT 读 / 写，不存 Flash）。原始记录 USB 导出（`R` / `X` 行）。
 - **0.5.2-p1（同日）**：换了围栏后，用本轮联网前刚拿到的定位（≤ 2 min）马上按新围栏重判（`ct_proto.c` 的 `rejudge_with_fix`），
   结果带在同一轮 telemetry 里。以前这个定位被作废，要等下一次心跳才判断（最慢约 2 个心跳周期 → 现在约 1 个）。
 - **上板要验证**：
@@ -338,12 +378,14 @@ IO13(围栏 TRIG) 这种没有外部下拉的"动作"脚，等于主动置位。
 
 | 文件 | 内容 |
 |---|---|
+| `FENCE_LOGIC.md` | 电子围栏判定逻辑（0.6.0）：余量 m(t)、警戒模式进出条件、快照规则、报警期间、异步上报、耗电估计、充电检测 |
 | `FENCE_BRINGUP.md` | 围栏高压块：电路、验收数据、修掉的 bug、未完成项 |
 | `POWER_BUDGET.md` | 功耗预算、深睡电流排查过程、供电架构问题、续航估算 |
 | `固件调试操作手册.pdf` | **三种形态怎么切、每种下有哪些指令和操作**、现场判断速查 |
 | `睡眠与运动唤醒机制.pdf` | 睡眠/唤醒机制的图文说明（给人看的版本） |
 | `MQTT_PROTOCOL.md` | **设备与后端的协议契约**（ct/v1，英文为准，发给云端工程师的就是它） |
 | `MQTT_PROTOCOL_zh.md` | 上面的中文对照版，改协议时两份一起改 |
+| `TODO.md` | **未完成事项汇总**（固件 / FleetManager / 硬件 / 测试），做完一项划掉 |
 | `PORTING_NOTES.md` | 从 pe_board 移植的记录。引脚映射表仍然准确，可当引脚速查用 |
 | `围栏调试与固件架构.html` | 本轮会话的图文回顾：带机过程 + 软件架构图（给人看，不是给新会话读的） |
 
@@ -384,6 +426,8 @@ IO13(围栏 TRIG) 这种没有外部下拉的"动作"脚，等于主动置位。
 ---
 
 ## 8. 待办
+
+> 2026-12-04 起完整清单在 `TODO.md`，这里只留大项。
 
 **硬件**
 

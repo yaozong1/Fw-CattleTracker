@@ -147,7 +147,12 @@ def main():
         f.write("\n".join(lines) + "\n")
     n_e = sum(1 for l in lines if l.startswith("E,"))
     n_s = sum(1 for l in lines if l.startswith("S,"))
-    print(f">>> saved {out}: {n_e} epoch lines, {n_s} satellite lines")
+    n_x = sum(1 for l in lines if l.startswith("X,"))
+    n_r = sum(1 for l in lines if l.startswith("R,"))
+    if n_x or n_r:   # 0.5.5 星座对比实验：R = 一次唤醒，X = 历元，# W = 每次唤醒的汇总
+        print(f">>> saved {out}: constellation experiment, {n_r} wakes, {n_x} epoch lines")
+    else:
+        print(f">>> saved {out}: {n_e} epoch lines, {n_s} satellite lines")
 
 
 if __name__ == "__main__":
