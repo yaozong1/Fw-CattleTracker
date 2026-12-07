@@ -546,6 +546,12 @@ bool mqtt_init_network(void)
     return true;
 }
 
+/* 0.6.1：本次连接用的是不是缓存接收（AT+QMTCFG="recv/mode",0,1,1 设成功了）。
+ * 缓存模式：下行先存在模组里（5 个位置），模组只吐「+QMTRECV: 0,<位置>」通知，
+ * 由 mqtt_drain_downlinks() 用 AT+QMTRECV 读出来。见 RECV_TEST.md。 */
+static bool s_recv_buffered;
+static int  s_drain_full;    /* 本次连接里 drain 时看到过「全满」的次数（溢出补救用） */
+
 /* force=false：没有会话就直接返回，不发无用的 QMTDISC/QMTCLOSE。
  * force=true ：重试路径用，socket 可能半开，必须强拆。 */
 static bool do_disconnect(bool force)
@@ -616,12 +622,25 @@ bool mqtt_connect_broker(void)
             goto connect_fail_delay;
         }
         
-        /* 2b. 下行接收模式：直接以 URC 吐出，并带上 payload 长度
-         *     +QMTRECV: 0,<msgid>,"<topic>",<len>,"<payload>"
-         *     有长度才能正确截取多行 / 含引号的 JSON。模组不认就退回无长度格式，不算失败。 */
-        send_at_command("AT+QMTCFG=\"recv/mode\",0,0,1");
-        if (!wait_for_ok(2000)) {
-            ESP_LOGW(TAG, "模组不支持 recv/mode 带长度，下行按无长度格式解析");
+        /* 2b. 下行接收模式（每次连接前都设，不依赖模组记住）。
+         *  0.6.1 默认缓存模式（CT_RECV_BUFFERED=1）：AT+QMTCFG="recv/mode",0,1,1
+         *     消息存在模组里，读出来是 +QMTRECV: 0,<msgid>,"<topic>",<len>,"<payload>"
+         *  设不上 → 这一轮退回 0.6.0 的直接吐出（0,0,1），不算连接失败，照常收下行、照常上报。 */
+        s_recv_buffered = false;
+#if CT_RECV_BUFFERED
+        send_at_command("AT+QMTCFG=\"recv/mode\",0,1,1");
+        if (wait_for_ok(2000)) {
+            s_recv_buffered = true;
+            ESP_LOGI(TAG, "下行：缓存接收模式");
+        } else {
+            ESP_LOGW(TAG, "模组不接受缓存接收模式，这一轮退回直接接收（0.6.0 方式）");
+        }
+#endif
+        if (!s_recv_buffered) {
+            send_at_command("AT+QMTCFG=\"recv/mode\",0,0,1");
+            if (!wait_for_ok(2000)) {
+                ESP_LOGW(TAG, "模组不支持 recv/mode 带长度，下行按无长度格式解析");
+            }
         }
 
         // 3. 打开MQTT网络连接
@@ -648,6 +667,7 @@ bool mqtt_connect_broker(void)
         ESP_LOGI(TAG, "Connected to MQTT broker successfully (attempt %d)", attempt);
         step("连 broker");
         mqtt_session_open = true;
+        s_drain_full = 0;
         return true;
 
 connect_fail_delay:
@@ -777,9 +797,176 @@ static int parse_qmtrecv(char *buf, int len, mqtt_recv_cb_t cb)
     return n;
 }
 
+/* ================= 0.6.1：缓存接收 =================
+ * RECV_TEST.md 实测（EG800K）：5 个位置；通知只有「+QMTRECV: 0,<位置>」；
+ * AT+QMTRECV? → +QMTRECV: 0,s0,s1,s2,s3,s4；AT+QMTRECV=0,<位置> 读出并清空该位置；
+ * 满了以后**静默丢新来的**（连接不断、不报错）→ 读到全满就重新订阅拿最新 retained。 */
+#define RECV_BUF        1536            /* 一条最长约 880 B（32 点围栏）+ 头 */
+#define RECV_MAX_ROUNDS 8
+static char s_recv_buf[RECV_BUF];
+
+/* 发一条命令，收到 OK / ERROR 就返回（读出类回复按长度字段等内容收全，内容里的 "OK" 不算）。
+ * 返回收到的字节数，结果在 s_recv_buf。 */
+static int at_collect(const char *cmd, uint32_t timeout_ms)
+{
+    send_at_command(cmd);                   /* 会清掉之前的输入：缓存模式下只是几条通知，无所谓 */
+    uart_read_busy = true;
+    int len = 0;
+    s_recv_buf[0] = '\0';
+    TickType_t t0 = xTaskGetTickCount();
+    while ((xTaskGetTickCount() - t0) < pdMS_TO_TICKS(timeout_ms) && len < RECV_BUF - 1) {
+        size_t avail = 0;
+        uart_get_buffered_data_len(UART_EG800_NUM, &avail);
+        if (avail == 0) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
+        int want = (int)avail;
+        if (want > RECV_BUF - 1 - len) want = RECV_BUF - 1 - len;
+        int r = uart_read_bytes(UART_EG800_NUM, (uint8_t *)s_recv_buf + len, want, 0);
+        if (r <= 0) continue;
+        len += r;
+        s_recv_buf[len] = '\0';
+        /* 有带长度的消息头：OK 必须出现在内容之后 */
+        const char *from = s_recv_buf;
+        const char *h = strstr(s_recv_buf, "+QMTRECV: ");
+        while (h) {
+            const char *q = strchr(h, '"');
+            const char *nl = strchr(h, '\n');
+            if (q && (!nl || q < nl)) {                  /* 这一行带引号 = 读出回复，不是通知 */
+                const char *tq = strchr(q + 1, '"');
+                if (tq && tq[1] == ',') {
+                    char *e;
+                    long pl = strtol(tq + 2, &e, 10);
+                    if (e[0] == ',' && e[1] == '"') from = e + 2 + pl;
+                }
+                break;
+            }
+            h = strstr(h + 10, "+QMTRECV: ");
+        }
+        if (from > s_recv_buf + len) continue;           /* 内容还没收全 */
+        if (strstr(from, "\r\nOK\r\n") || strstr(from, "OK\r\n") || strstr(from, "ERROR")) break;
+    }
+    uart_read_busy = false;
+    return len;
+}
+
+/* 解析 AT+QMTRECV? 的回复：「+QMTRECV: 0,s0,s1,...」（夹在里面的「+QMTRECV: 0,n」通知跳过）。
+ * 返回位置数，-1 = 没找到 */
+static int parse_slots(int slots[], int max)
+{
+    for (const char *h = strstr(s_recv_buf, "+QMTRECV: "); h; h = strstr(h + 10, "+QMTRECV: ")) {
+        char line[64];
+        int li = 0;
+        bool digits_only = true;
+        for (const char *k = h + 10; *k && *k != '\r' && *k != '\n' && li < (int)sizeof(line) - 1; ++k) {
+            if (*k != ',' && (*k < '0' || *k > '9')) digits_only = false;
+            line[li++] = *k;
+        }
+        line[li] = '\0';
+        int commas = 0;
+        for (int i = 0; i < li; ++i) commas += (line[i] == ',');
+        if (!digits_only || commas < 2) continue;        /* 通知（0,<位置>）或读出回复 */
+        int ns = 0;
+        char *save = NULL;
+        char *tok = strtok_r(line, ",", &save);          /* 第一个是 client_idx */
+        while ((tok = strtok_r(NULL, ",", &save)) != NULL && ns < max) slots[ns++] = atoi(tok);
+        return ns;
+    }
+    return -1;
+}
+
+int mqtt_drain_downlinks(mqtt_recv_cb_t cb)
+{
+    if (!s_recv_buffered) return 0;
+    int total = 0;
+    for (int round = 0; round < RECV_MAX_ROUNDS; ++round) {
+        int slots[8];
+        at_collect("AT+QMTRECV?", 2000);
+        int ns = parse_slots(slots, 8);
+        if (ns <= 0) {
+            ESP_LOGW(TAG, "查缓存没解析到结果：%s", s_recv_buf);
+            break;
+        }
+        int filled = 0;
+        for (int i = 0; i < ns; ++i) filled += slots[i] ? 1 : 0;
+        if (!filled) break;
+        if (filled == ns) {
+            s_drain_full++;
+            ESP_LOGW(TAG, "缓存 %d 个位置全满：可能有消息被模组丢掉，稍后重新订阅拿最新 retained", ns);
+        }
+        for (int i = 0; i < ns; ++i) {
+            if (!slots[i]) continue;
+            char cmd[24];
+            snprintf(cmd, sizeof(cmd), "AT+QMTRECV=0,%d", i);
+            int n = at_collect(cmd, 3000);
+            int got = parse_qmtrecv(s_recv_buf, n, cb);
+            if (got == 0) ESP_LOGW(TAG, "读位置 %d 没解析出消息：%.*s", i, n > 200 ? 200 : n, s_recv_buf);
+            total += got;
+        }
+    }
+    ESP_LOGI(TAG, "缓存读空：本次读出 %d 条（RI 累计 %lu 次）", total, (unsigned long)modem_ri_edges());
+    return total;
+}
+
+bool mqtt_recv_is_buffered(void) { return s_recv_buffered; }
+
+/* 缓存模式的订阅：每批 ≤ MQTT_SUB_MAX_PER_CMD 个 topic，等 SUBACK → 等 retained 推完 → drain。
+ * 每批留 1 个空位给订阅那一刻正好到的实时消息。看到过全满 → 按同样的批次再订阅一次（每次调用最多一次）。 */
+static bool subscribe_buffered(const char *const topics[], int n_topics, mqtt_recv_cb_t cb)
+{
+    static uint16_t s_sub_id = 0;
+    static char cmd[384];
+    bool ok_all = true;
+    int got = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        int full0 = s_drain_full;
+        for (int start = 0; start < n_topics; start += MQTT_SUB_MAX_PER_CMD) {
+            int end = start + MQTT_SUB_MAX_PER_CMD;
+            if (end > n_topics) end = n_topics;
+            s_sub_id = (uint16_t)((s_sub_id % 65535U) + 1U);
+            int k = snprintf(cmd, sizeof(cmd), "AT+QMTSUB=0,%u", (unsigned)s_sub_id);
+            for (int i = start; i < end && k < (int)sizeof(cmd); ++i) {
+                k += snprintf(cmd + k, sizeof(cmd) - k, ",\"%s\",1", topics[i]);
+            }
+            char want[32];
+            snprintf(want, sizeof(want), "+QMTSUB: 0,%u,0", (unsigned)s_sub_id);
+            send_at_command(cmd);
+            if (!wait_for_ok_then_contains(want, SUBACK_TIMEOUT_MS)) {
+                ESP_LOGW(TAG, "订阅没有收到 SUBACK：%d 个 topic 的第 %d–%d 个", n_topics, start + 1, end);
+                ok_all = false;
+                continue;
+            }
+            vTaskDelay(pdMS_TO_TICKS(CT_SUB_SETTLE_MS));   /* 等 retained 推完 */
+            got += mqtt_drain_downlinks(cb);
+        }
+        if (!ok_all || s_drain_full == full0) break;
+        if (pass == 0) ESP_LOGW(TAG, "订阅期间缓存全满过 → 按同样的批次重新订阅一次，拿每个 topic 最新的 retained");
+    }
+    ESP_LOGI(TAG, "订阅 %d 个 topic（缓存接收），%s，收到 %d 条下行", n_topics, ok_all ? "SUBACK OK" : "有 SUBACK 失败", got);
+    step("订阅+收下行");
+    return ok_all;
+}
+
+bool mqtt_unsubscribe(const char *const topics[], int n_topics)
+{
+    static uint16_t s_uns_id = 0x8000;
+    char cmd[256];
+    s_uns_id = (uint16_t)(s_uns_id >= 0xFFFF ? 0x8000 : s_uns_id + 1);
+    int k = snprintf(cmd, sizeof(cmd), "AT+QMTUNS=0,%u", (unsigned)s_uns_id);
+    for (int i = 0; i < n_topics && k < (int)sizeof(cmd); ++i) {
+        k += snprintf(cmd + k, sizeof(cmd) - k, ",\"%s\"", topics[i]);
+    }
+    char want[32];
+    snprintf(want, sizeof(want), "+QMTUNS: 0,%u,0", (unsigned)s_uns_id);
+    send_at_command(cmd);
+    bool ok = wait_for_ok_then_contains(want, 5000);
+    if (!ok) ESP_LOGW(TAG, "退订没收到确认（不影响：断开连接时订阅也会清掉）");
+    return ok;
+}
+
 bool mqtt_subscribe_collect(const char *const topics[], int n_topics,
                             uint32_t window_ms, mqtt_recv_cb_t cb)
 {
+    if (s_recv_buffered) return subscribe_buffered(topics, n_topics, cb);
+
     static uint16_t s_sub_id = 0;
     static char     buf[SUBCOLLECT_BUF];   /* 静态：周期任务栈放不下 4 KB */
     static char     cmd[384];
@@ -2131,6 +2318,7 @@ void mqtt_init(void)
     ESP_ERROR_CHECK(uart_set_pin(UART_EG800_NUM, MODEM_UART_TX_PIN, MODEM_UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
     ESP_LOGI("UART", "Modem UART pins: TX=IO%d -> EG800 RXD, RX=IO%d <- EG800 TXD",
              MODEM_UART_TX_PIN, MODEM_UART_RX_PIN);
+    modem_ri_init();      /* 0.6.1：RI 只计数，0.6.2 在线待命时用来叫醒 light sleep */
 }
 
 mqtt_state_t get_mqtt_state(void)

@@ -57,6 +57,13 @@ ESP32-S3 牛羊项圈：GNSS 定位 + LTE 上报 + 电子围栏高压块。
   出货时 `CT_GNSS_DIAG=0` 连同诊断一起去掉。
 - **0.5.4-p1（12-03 晚）**：透传里电脑发 `ESC ESC "CTRST" CR` → 固件给 RESET_N 120 ms 脉冲。`gnss_console.py --exp` 默认用
   「CFG-SLEEP Backup → 等 --gap 秒 → RESET 唤醒」做每次唤醒，和项圈平时一样（`--wake hot` 改回软件热启动）。
+- **0.6.1-p1（12-07，未编译）**：下行改用 MQTT **缓存接收**（依据 `RECV_TEST.md`），正常流程的行为不变。
+  - 每次连接前设 `AT+QMTCFG="recv/mode",0,1,1`；设不上这一轮退回 0.6.0 直接接收（不算连接失败）。`CT_RECV_BUFFERED=0` 整体退回。
+  - 订阅按 4 + 2 分批，每批 SUBACK 后等 `CT_SUB_SETTLE_MS`（1 s）→ `mqtt_drain_downlinks()` 读到空为止；
+    drain 时 5 个位置全满 → 按同样批次重新订阅一次（模组满了静默丢新来的，重订拿最新 retained）。
+  - 围栏内容拉完 `AT+QMTUNS` 退订；发 status 之前再 drain 一次。
+  - RI（IO39）切成 GPIO + 下降沿计数（`modem_ri_init()` / `modem_ri_edges()`），0.6.1 只打日志，0.6.2 在线待命时用来叫醒 light sleep。
+  - 0.6.2 计划：警戒区 / 报警期间模组在线待命（方案 2），见 `TODO.md`。
 - **0.6.0-p1（12-07，编译 + 主机测试通过，未上板）**：围栏警戒模式 + 充电检测。设计见 `FENCE_LOGIC.md`。
   起因：12-06 现场 0.5.6 在边界附近反应慢（每轮只出一个点、两点间隔约 2.3 min；回来 5 min 才解除；17:00 用 5 s 快速点误报）。
   - 定位只剩两种：**快照**（只用快速定位点）和**警戒模式**（GNSS 不关、MCU 不睡，每秒用最近 3 s 中位判一次）。
@@ -267,9 +274,11 @@ USB-Serial-JTAG 为次级。深睡会断开 USB 枚举，所以调试深睡循�
 
 | 开关 | 形态 | 用途 |
 |---|---|---|
+| `POWER_TEST = 1` | 功耗测试 | `power_test.c`，单击 IO0 切 GNSS / 4G 状态（`POWER_TEST.md`），优先于下面几个 |
+| `RECV_TEST = 1` | MQTT 缓存接收测试 | `recv_test.c`，验证 EG800K 缓存接收模式（`RECV_TEST.md`），单击 IO0 切 MCU 醒 / 睡 |
 | `FENCE_BENCH = 1` | 围栏台架 | 串口 `f` 命令集，手动充电/放电/连发 |
 | `SELFTEST = 1` | 产测自检 | `eg915_selftest.c`，IO0 双击触发 |
-| 两个都 0 | **生产固件** | 运动驱动的定位上报循环 |
+| 都是 0 | **生产固件** | 运动驱动的定位上报循环 |
 
 生产固件内部还有第三个开关，它决定主循环的形态，比上表更影响实际行为：
 
@@ -372,12 +381,26 @@ IO13(围栏 TRIG) 这种没有外部下拉的"动作"脚，等于主动置位。
 峰值 6.5 A / 3 ms，程控电源的引线电感、CC 恢复、环路带宽全都跟不上，
 会给出系统性错误的结论。**必须用电池。** 详见 `FENCE_BRINGUP.md` 第 4 节。
 
+### 5.7 IO39~IO42 上电默认是 JTAG，当 GPIO 用要先切功能
+
+IO39/40/41/42 = MTCK/MTDO/MTDI/MTMS。只调 `gpio_set_direction()` 不会切成 GPIO：
+2026-12-07 DTR（IO40）写 1 读回 0，模组一直不睡。先 `esp_rom_gpio_pad_select_gpio(pin)`。
+IO41/42 是 UART，UART 驱动自己会切，不受影响；**RI（IO39）以后用也要切**。
+
+### 5.8 4G 模组睡眠：`AT+QSCLK=1` + DTR 高，两个都要
+
+设置不保存，每次开机后都要重发。DTR 低 = 叫醒 / 不让睡。睡着时驻网和 MQTT 连接都在。
+3.8 V 轨上 R28（330 Ω 最小负载）不管模组睡不睡都烧约 15 mA（电池侧），见 `POWER_TEST.md` 和 TODO 硬件节。
+
 ---
 
 ## 6. 文档索引
 
 | 文件 | 内容 |
 |---|---|
+| `RECV_TEST.md` | MQTT 缓存接收测试固件（`RECV_TEST=1`）：验证缓存模式支持、缓存位置数、读出格式、MCU 睡眠时不丢消息 |
+| `POWER_TEST.md` | 功耗测试固件（`POWER_TEST=1`）：单击 IO0 切 11 个 GNSS / 4G / 睡眠状态；各部分电流实测和结论（MCU 40 mA、GNSS 22 mA、模组睡眠 + R28 约 16 mA） |
+| `CHANGELIST.md` | 各版本改动记录（从 0.6.1 开始） |
 | `FENCE_LOGIC.md` | 电子围栏判定逻辑（0.6.0）：余量 m(t)、警戒模式进出条件、快照规则、报警期间、异步上报、耗电估计、充电检测 |
 | `FENCE_BRINGUP.md` | 围栏高压块：电路、验收数据、修掉的 bug、未完成项 |
 | `POWER_BUDGET.md` | 功耗预算、深睡电流排查过程、供电架构问题、续航估算 |

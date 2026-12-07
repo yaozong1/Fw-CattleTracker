@@ -420,7 +420,7 @@ bool ct_report(const ct_report_t *r_in)
             ESP_LOGW(TAG, "订阅下行失败，本轮只上报");
         } else {
             /* 围栏内容只在版本号变了时才订阅（几百字节，不能每次连网都收，协议 §5.4）。
-             * 不用退订：clean session，断开连接订阅就没了 */
+             * 直接接收模式不用退订（clean session，断开就没了）；缓存模式拉完退订，见下面 */
             bool need_id = false, need_all = false;
             ct_fence_fetch_needed(&need_id, &need_all);
             if (need_id || need_all) {
@@ -431,10 +431,18 @@ bool ct_report(const ct_report_t *r_in)
                 if (!mqtt_subscribe_collect(fs, nf, CT_DOWNLINK_WAIT_MS, on_downlink)) {
                     ESP_LOGW(TAG, "拉取围栏失败，下次连网再试");
                 }
+                /* 缓存模式：拉完就退订（0.6.2 在线待命时连接不断，不退订以后每次改围栏都会实时推过来占位置） */
+                if (mqtt_recv_is_buffered()) mqtt_unsubscribe(fs, nf);
             }
             if (fence_run_sync()) {   /* 生效的围栏变了 → 判定状态清零 */
                 rejudge_with_fix(&rr);
             }
+        }
+
+        /* 缓存模式：生成 status 之前再读一次，订阅之后这几秒里到的下行也能算进这一轮的 applied。
+         * 之后到的（发布那一两秒）留在模组里会随断开丢掉，但它是 retained，下次连网还会再推。 */
+        if (mqtt_recv_is_buffered() && mqtt_drain_downlinks(on_downlink) > 0 && fence_run_sync()) {
+            rejudge_with_fix(&rr);
         }
 
         bool ok = false;

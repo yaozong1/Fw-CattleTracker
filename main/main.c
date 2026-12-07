@@ -23,6 +23,8 @@
 #include "ct_config.h"
 #include "gnss_diag.h"
 #include "fence_run.h"
+#include "power_test.h"
+#include "recv_test.h"
 
 static const char *TAG = "APP";
 
@@ -48,7 +50,21 @@ void app_main(void)
     devid_init(cold_boot);
     ct_cfg_load();      /* 已生效的下行（config / stim / all/stim），依赖上面的 NVS 初始化 */
 
-#if FENCE_BENCH
+#if POWER_TEST
+    /* 功耗测试固件（POWER_TEST.md）：单击 IO0 切换 GNSS / 4G 的开关组合，不进深睡 */
+    gpio_init();
+    power_test_start();
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+#elif RECV_TEST
+    /* MQTT 缓存接收测试固件（RECV_TEST.md）：单击 IO0 在「MCU 醒着」和「MCU + 模组都睡」之间切换 */
+    gpio_init();
+    recv_test_start();
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+#elif FENCE_BENCH
     /* 围栏台架测试固件：只起 GPIO（含引脚安全态）+ 电池 ADC + 控制台。
      * 刻意不启动 GNSS / MQTT / 运动传感器 / gps_mqtt_cycle_task ——
      * 后者会在 30 秒后进深睡，测到一半板子就睡了。 */

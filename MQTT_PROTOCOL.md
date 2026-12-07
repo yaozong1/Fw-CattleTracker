@@ -92,6 +92,18 @@ PUBLISH  ct/v1/{id}/telemetry
 DISCONNECT
 ```
 
+Firmware ≥ 0.6.1 receives in the modem's **buffered mode** (5 message slots in the
+modem, read out with `AT+QMTRECV`). The order is the same, with these differences —
+invisible to the backend:
+
+```
+SUBSCRIBE in batches of ≤ 4 topics (config, stim, all/stim, diag | fence_ver, all/fence_ver);
+  after each SUBACK wait ~1 s, then read the buffer until empty
+  buffer ever full → subscribe the same batches once more (gets the latest retained of each)
+fence / all/fence: subscribe, read, then UNSUBSCRIBE
+read the buffer once more just before PUBLISH status
+```
+
 `status` is published **after** downlinks are applied, so it is the
 acknowledgement of what the device is now running.
 
@@ -183,6 +195,9 @@ Format will be defined with the fence design.
 ## 5. Downlink
 
 All downlinks: **retained, QoS 1**, JSON object with an integer `ver`.
+This is required, not a recommendation: the device only ever needs the **latest** message of
+each topic, and relies on the broker's retained copy to catch up after being offline or when
+its 5-slot buffer overflowed (firmware ≥ 0.6.1). A non-retained downlink can be lost.
 
 Device behaviour, for every downlink topic:
 

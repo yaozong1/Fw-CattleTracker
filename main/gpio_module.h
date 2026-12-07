@@ -30,6 +30,11 @@ int  gnss_get_jam_level(void);
 /* 充电检测（0.6.0）：1 = 接着充电器、正在充电，0 = 没在充电（没接 / 充满），-1 = 这个板子没开（CT_CHG_DET=0） */
 int  chg_det_read(void);
 
+/* 模组 RI（IO39，0.6.1）：每吐一条 URC 拉低约 120 ms。上电默认是 JTAG MTCK，modem_ri_init() 切成 GPIO、
+ * 用下降沿中断计数。只当「可能有事」的提示（实测每条消息约 2 个下降沿），以查缓存为准。 */
+void     modem_ri_init(void);
+uint32_t modem_ri_edges(void);
+
 // 电子围栏引脚安全状态（充电关闭、不触发）
 void fence_pins_safe_init(void);
 // LT3750 DONE# 为低电平表示充电完成

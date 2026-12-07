@@ -82,6 +82,19 @@ PUBLISH  ct/v1/{id}/telemetry
 DISCONNECT
 ```
 
+固件 ≥ 0.6.1 用模组的**缓存接收模式**（模组里 5 个位置，用 `AT+QMTRECV` 读出）。顺序不变，区别如下（后台看不出来）：
+
+```
+分批订阅，每批 ≤ 4 个 topic（config, stim, all/stim, diag | fence_ver, all/fence_ver）；
+  每批 SUBACK 后等约 1 s，把缓存读空
+  读到过全满 → 按同样的批次再订阅一次（拿每个 topic 最新的 retained）
+fence / all/fence：订阅、读出，然后退订
+发 status 之前再读一次缓存
+```
+
+**所有下行必须是 retained + 带 `ver`**：设备只需要每个 topic 最新的一条，离线期间、或者缓存满了丢消息时，
+都靠 broker 的 retained 副本补回来。非 retained 的下行可能丢失。
+
 `status` 放在下行**应用之后**才发，所以它就是"设备现在在用什么"的回执。
 
 ---

@@ -523,6 +523,24 @@
 #define FENCE_BENCH 0
 #endif
 
+/* ======================================================================
+ * POWER_TEST=1：【功耗测试固件】（POWER_TEST.md）。单击 IO0 依次切换 7 个状态
+ * （GNSS Backup / 定位 × 4G 断电 / 连着不发 / 连着每 10 s 发一条），CONN_LED 闪 N 下 = 状态 N。
+ * 不进深睡、不跑定位上报流程。测完改回 0。优先于 FENCE_BENCH / SELFTEST。
+ * ====================================================================== */
+#ifndef POWER_TEST
+#define POWER_TEST 0
+#endif
+
+/* ======================================================================
+ * RECV_TEST=1：【MQTT 缓存接收测试固件】（RECV_TEST.md）。验证 EG800K 的缓存接收模式
+ * （recv/mode 缓存 + AT+QMTRECV 读），单击 IO0 在「MCU 醒着」和「MCU + 模组都睡」之间切换。
+ * 读到的下行只打印、不应用。测完改回 0。POWER_TEST 优先。
+ * ====================================================================== */
+#ifndef RECV_TEST
+#define RECV_TEST 0
+#endif
+
 /* D25 (SS14) 焊了没有。
  * D25 是 5V->12V 升压(U18 MT3608)的整流二极管，而 12V 就是 LT3750 的 VCC。
  * D25 不在 => 12V 轨恒为 0 => LT3750 完全无法工作 => 整个高压部分是死的。
@@ -821,7 +839,7 @@
  * 业务代码通过 ct_cfg() 取值，不直接用这些宏。
  * ========================================================================== */
 #ifndef CT_FW_VERSION
-#define CT_FW_VERSION "0.6.0-p1"
+#define CT_FW_VERSION "0.6.1-p1"
 #endif
 
 /* ---- 深睡唤醒方式 ----
@@ -874,7 +892,17 @@
 #endif
 
 #ifndef CT_DOWNLINK_WAIT_MS
-#define CT_DOWNLINK_WAIT_MS 3000
+#define CT_DOWNLINK_WAIT_MS 3000      // 0.6.0 直接接收：订阅后统一等多久（缓存模式不用）
+#endif
+
+/* 0.6.1：下行用 MQTT 缓存接收（RECV_TEST.md）。1 = 缓存模式（设不上自动退回直接接收），
+ * 0 = 整体退回 0.6.0 的直接接收 */
+#ifndef CT_RECV_BUFFERED
+#define CT_RECV_BUFFERED 1
+#endif
+/* 缓存模式：每批订阅收到 SUBACK 后等多久再读缓存（等 retained 推完） */
+#ifndef CT_SUB_SETTLE_MS
+#define CT_SUB_SETTLE_MS 1000
 #endif
 
 /* EG800 一条 AT+QMTSUB 里最多放几个 topic。2026-12-02 实测 6 个回 ERROR，4 个一直正常。

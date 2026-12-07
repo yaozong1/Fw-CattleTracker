@@ -61,6 +61,14 @@ bool mqtt_subscribe_collect(const char *const topics[], int n_topics,
 bool mqtt_disconnect_broker(void);
 void mqtt_poll_urc(void);
 
+/* 0.6.1 缓存接收（RECV_TEST.md）：
+ * mqtt_recv_is_buffered()  本次连接是否用缓存模式（设不上会退回 0.6.0 的直接接收）
+ * mqtt_drain_downlinks(cb) 查缓存 → 逐条读出回调 → 再查，直到读空。直接接收模式下什么都不做，返回 0
+ * mqtt_unsubscribe()       退订（围栏内容拉完就退，0.6.2 在线待命时必须） */
+bool mqtt_recv_is_buffered(void);
+int  mqtt_drain_downlinks(mqtt_recv_cb_t cb);
+bool mqtt_unsubscribe(const char *const topics[], int n_topics);
+
 // 在唤醒模组之前采一次空载电池电压，供本轮上报使用
 void battery_snapshot_idle(void);
 
@@ -95,4 +103,4 @@ void mqtt_init(void);
 mqtt_state_t get_mqtt_state(void);
 void set_mqtt_state(mqtt_state_t state);
 
-#endif // MQTT_MODULE_H
+#endif // MQTT_MODULE_H

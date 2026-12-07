@@ -3,6 +3,7 @@
 #include "hardware_config.h"
 #include "driver/gpio.h"
 #include "esp_rom_gpio.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -350,3 +351,33 @@ void led1_on(void)  { led_set(LED_ESP_PIN, true); }
 void led1_off(void) { led_set(LED_ESP_PIN, false); }
 void led3_on(void)  { led_set(LED_CONN_PIN, true); }
 void led3_off(void) { led_set(LED_CONN_PIN, false); }
+
+/* ---------------- 模组 RI（IO39，0.6.1） ---------------- */
+static volatile uint32_t s_ri_edges;
+
+static void IRAM_ATTR ri_isr(void *arg)
+{
+    (void)arg;
+    s_ri_edges++;
+}
+
+void modem_ri_init(void)
+{
+    static bool s_done;
+    if (s_done) return;
+    s_done = true;
+    esp_rom_gpio_pad_select_gpio(MODEM_RI_PIN);          /* IO39 默认 JTAG MTCK（CLAUDE.md 5.7） */
+    gpio_set_direction(MODEM_RI_PIN, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(MODEM_RI_PIN, GPIO_FLOATING);    /* 经电平转换进来，空闲为高，不加上下拉 */
+    gpio_set_intr_type(MODEM_RI_PIN, GPIO_INTR_NEGEDGE);
+    esp_err_t e = gpio_install_isr_service(0);
+    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE("GPIO", "gpio_install_isr_service 失败（%d），RI 不计数", e);
+        return;
+    }
+    gpio_isr_handler_add(MODEM_RI_PIN, ri_isr, NULL);
+    gpio_intr_enable(MODEM_RI_PIN);
+    ESP_LOGI("GPIO", "模组 RI（IO%d）已切成 GPIO，下降沿计数", MODEM_RI_PIN);
+}
+
+uint32_t modem_ri_edges(void) { return s_ri_edges; }

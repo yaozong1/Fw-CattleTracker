@@ -18,6 +18,8 @@ idf_component_register(
               "gnss_diag.c"
               "fence_logic.c"
               "fence_run.c"
+              "power_test.c"
+              "recv_test.c"
        INCLUDE_DIRS ""
 )
 
