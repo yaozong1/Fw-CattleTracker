@@ -4,6 +4,24 @@
 
 ---
 
+## 电击测试固件 STIM_TEST（2026-12-08，两种形态都已编译通过，未上板）
+
+生产固件行为不变（`STIM_TEST=0` 时新代码不编译，status / telemetry 一个字段都不多）。操作和判据见 `STIM_TEST.md`。
+
+| 文件 | 改动 |
+|---|---|
+| `stim_test.c/.h`（新） | 测试形态：IO0 单击 arm、双击跑一轮、长按自动 20 轮、未 arm 长按清零；每轮 放电前快照 → alarm(test) → 报警 10 s → 10 连发（照抄 `fence_bench.c` 时序）→ +1 s / +10 s 检查 → 等下行到 +40 s → 判定 → telemetry(`stim_test`) + status；轮号先存 NVS，MCU 复位打断的那一轮下次开机补报 FAIL |
+| `hardware_config.h` | `STIM_TEST` 开关和 `STIM_TEST_*` 参数（报警 10 s、10 发、间隔 1 ms、arm 60 s、自动 20 轮 / 30 s、+10 s、+40 s、重连 120 s、放电前 ≥ 3.50 V、放电后 ≥ 3.30 V、GGA 间隔 3 s） |
+| `main.c` / `CMakeLists.txt` | `#elif STIM_TEST` 分支（在 BUZZER_TEST 之后、FENCE_BENCH 之前）；加 `stim_test.c` |
+| `ct_proto.c/.h` | `CT_REASON_STIM_TEST`（"stim_test"）；`ct_link_send_status()`；`STIM_TEST` 时 status 加 `stim_test`、`fw` 带 `+stimtest`，telemetry 带 `test: true`，reason = stim_test 时带本轮明细 |
+| `mqtt_module.c/.h` | `mqtt_at_query()`：发一条查询 AT、拿整段回复（健康检查用） |
+
+**12-08 晚补：止损**（CT-001 摔坏后暴露，`FENCE_BRINGUP.md` §8）：`fire()` 开 12V 后最多等 `STIM_TEST_HV_READY_MS`（500 ms）DONE 变高，
+否则 `hv_not_ready` 不放电；每发前 DONE 必须高；超时 / < 2 ms /充电前 DONE 低 → 立刻停；DONE 回高的检查挪到关 12V 之前。
+FleetManager 加 `hv_not_ready` 说明。
+
+---
+
 ## 0.6.2-p1（2026-12-07，未编译 / 未上板）—— 警戒区和报警期间模组在线待命（方案 2）
 
 设计见 `FENCE_LOGIC.md` §5、§6。依据：`POWER_TEST.md`（模组睡眠 + 在网约 +16 mA）、`RECV_TEST.md`（缓存接收、RI 唤醒）。

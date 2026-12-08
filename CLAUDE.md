@@ -57,6 +57,7 @@ ESP32-S3 牛羊项圈：GNSS 定位 + LTE 上报 + 电子围栏高压块。
   出货时 `CT_GNSS_DIAG=0` 连同诊断一起去掉。
 - **0.5.4-p1（12-03 晚）**：透传里电脑发 `ESC ESC "CTRST" CR` → 固件给 RESET_N 120 ms 脉冲。`gnss_console.py --exp` 默认用
   「CFG-SLEEP Backup → 等 --gap 秒 → RESET 唤醒」做每次唤醒，和项圈平时一样（`--wake hot` 改回软件热启动）。
+- **12-08：电击测试固件 `STIM_TEST`**（不影响生产固件，`STIM_TEST=0` 时不编译）。见 `STIM_TEST.md`、`CHANGELIST.md`。
 - **0.6.2-p1（12-07，未编译 / 未上板）**：警戒区和报警期间**模组在线待命**（方案 2）。详见 `CHANGELIST.md`、`FENCE_LOGIC.md` §5、§6。
   - 上报任务：16 条队列 + 长连接（`link_hold()`）；在线时模组 QSCLK=1 + DTR 高，RI 有动静就读下行
   - 报警：在动 = 警戒 + 在线 + 30 s 报位置；静止 120 s → 关 GNSS、light sleep、模组再在线 10 min（RI / 运动叫醒）；
@@ -281,6 +282,7 @@ USB-Serial-JTAG 为次级。深睡会断开 USB 枚举，所以调试深睡循�
 |---|---|---|
 | `POWER_TEST = 1` | 功耗测试 | `power_test.c`，单击 IO0 切 GNSS / 4G 状态（`POWER_TEST.md`），优先于下面几个 |
 | `RECV_TEST = 1` | MQTT 缓存接收测试 | `recv_test.c`，验证 EG800K 缓存接收模式（`RECV_TEST.md`），单击 IO0 切 MCU 醒 / 睡 |
+| `STIM_TEST = 1` | 电击测试 | `stim_test.c`（`STIM_TEST.md`）：IO0 单击 arm、双击跑一轮「报警 10 s → 10 连发 → 检查模组 / GNSS / 加速度计 / MCU / 电池」，结果进 status / telemetry 的 `stim_test`。**会真的放电** |
 | `FENCE_BENCH = 1` | 围栏台架 | 串口 `f` 命令集，手动充电/放电/连发 |
 | `SELFTEST = 1` | 产测自检 | `eg915_selftest.c`，IO0 双击触发 |
 | 都是 0 | **生产固件** | 运动驱动的定位上报循环 |
@@ -403,6 +405,7 @@ IO41/42 是 UART，UART 驱动自己会切，不受影响；**RI（IO39）以后
 
 | 文件 | 内容 |
 |---|---|
+| `STIM_TEST.md` | 电击测试固件（`STIM_TEST=1`）：模拟出界 → 报警 → 10 连发，前后检查各部件；判据代码表、结果字段、FleetManager 怎么看 |
 | `RECV_TEST.md` | MQTT 缓存接收测试固件（`RECV_TEST=1`）：验证缓存模式支持、缓存位置数、读出格式、MCU 睡眠时不丢消息 |
 | `POWER_TEST.md` | 功耗测试固件（`POWER_TEST=1`）：单击 IO0 切 11 个 GNSS / 4G / 睡眠状态；各部分电流实测和结论（MCU 40 mA、GNSS 22 mA、模组睡眠 + R28 约 16 mA） |
 | `CHANGELIST.md` | 各版本改动记录（从 0.6.1 开始） |

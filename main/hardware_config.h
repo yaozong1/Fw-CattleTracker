@@ -549,6 +549,56 @@
 #define BUZZER_TEST 0
 #endif
 
+/* ======================================================================
+ * STIM_TEST=1：【电击测试固件】（STIM_TEST.md / stim_test.h）。模拟「出界 → 报警 10 s → 电击」，
+ * 检查放电后模组 / GNSS / 加速度计 / MCU / 电池是否正常，结果进 status.stim_test 和
+ * telemetry(reason=stim_test)。IO0 单击 arm，arm 后双击跑 1 轮、长按 2 s 自动连跑。
+ * 会真的放电：输出端接 500 Ω 负载、电池供电（FENCE_BRINGUP.md 第 4 节）。测完改回 0。
+ * POWER_TEST / RECV_TEST / BUZZER_TEST 优先，优先于 FENCE_BENCH。
+ * ====================================================================== */
+#ifndef STIM_TEST
+#define STIM_TEST 1
+#endif
+#ifndef STIM_TEST_ALARM_S
+#define STIM_TEST_ALARM_S 10              // 放电前报警（蜂鸣器）多久
+#endif
+#ifndef STIM_TEST_SHOTS
+#define STIM_TEST_SHOTS 10                // 每轮几连发（和验收的 `f burst 10 1` 一样）
+#endif
+#ifndef STIM_TEST_SHOT_INTERVAL_MS
+#define STIM_TEST_SHOT_INTERVAL_MS 1      // 两发起点的最小间隔；1 = 充满就打（约 5 ms 一发）
+#endif
+#ifndef STIM_TEST_ARM_S
+#define STIM_TEST_ARM_S 60                // 单击 arm 后多久内有效
+#endif
+#ifndef STIM_TEST_AUTO_ROUNDS
+#define STIM_TEST_AUTO_ROUNDS 20          // 长按自动连跑几轮
+#endif
+#ifndef STIM_TEST_AUTO_GAP_S
+#define STIM_TEST_AUTO_GAP_S 30           // 自动连跑时两轮之间歇多久
+#endif
+#ifndef STIM_TEST_POST_S
+#define STIM_TEST_POST_S 10               // 放电后第二次检查的时刻（第一次固定 +1 s）
+#endif
+#ifndef STIM_TEST_DL_WINDOW_S
+#define STIM_TEST_DL_WINDOW_S 40          // 放电后继续在线收下行到第几秒，然后判定、上报
+#endif
+#ifndef STIM_TEST_RECONNECT_MAX_S
+#define STIM_TEST_RECONNECT_MAX_S 120     // MQTT 被打断后最多重连多久，超过判 FAIL
+#endif
+#ifndef STIM_TEST_VBAT_START_MV
+#define STIM_TEST_VBAT_START_MV 3500      // 放电前电池低于这个不放电（这一轮判 FAIL）
+#endif
+#ifndef STIM_TEST_VBAT_FAIL_MV
+#define STIM_TEST_VBAT_FAIL_MV 3300       // 放电后 300 ms 内最低电压低于这个判 FAIL（模组 / MCU 掉电风险）
+#endif
+#ifndef STIM_TEST_HV_READY_MS
+#define STIM_TEST_HV_READY_MS 500         // 开 12V（+50 ms）后最多再等多久 DONE 变高，等不到 = 高压未就绪，不放电
+#endif
+#ifndef STIM_TEST_GGA_GAP_WARN_MS
+#define STIM_TEST_GGA_GAP_WARN_MS 3000    // 放电后两句 GGA 间隔超过这个判 WARN（正常 1 s 一句）
+#endif
+
 /* D25 (SS14) 焊了没有。
  * D25 是 5V->12V 升压(U18 MT3608)的整流二极管，而 12V 就是 LT3750 的 VCC。
  * D25 不在 => 12V 轨恒为 0 => LT3750 完全无法工作 => 整个高压部分是死的。

@@ -70,6 +70,8 @@ int  mqtt_drain_downlinks(mqtt_recv_cb_t cb);
 bool mqtt_unsubscribe(const char *const topics[], int n_topics);
 bool mqtt_conn_alive(void);              /* 0.6.2：AT+QMTCONN? 看连接还在不在 */
 uint32_t mqtt_ri_at_last_drain(void);    /* 0.6.2：最后一次查缓存之前的 RI 计数 */
+/* 发一条查询类 AT，整段回复拷进 out（到 OK / ERROR 为止），返回字节数（STIM_TEST 健康检查用） */
+int  mqtt_at_query(const char *cmd, char *out, int out_sz, uint32_t timeout_ms);
 
 // 在唤醒模组之前采一次空载电池电压，供本轮上报使用
 void battery_snapshot_idle(void);

@@ -23,6 +23,9 @@
 #include "gnss_diag.h"
 #include "fence_run.h"
 #include "gpio_module.h"
+#if STIM_TEST
+#include "stim_test.h"
+#endif
 
 static const char *TAG = "CT";
 
@@ -201,6 +204,7 @@ const char *ct_reason_str(ct_reason_t r)
         case CT_REASON_MANUAL:    return "manual";
         case CT_REASON_FENCE:     return "fence";
         case CT_REASON_ALARM:     return "alarm";
+        case CT_REASON_STIM_TEST: return "stim_test";
         default:                  return "none";
     }
 }
@@ -233,7 +237,11 @@ static char *build_status(const char *iccid)
     cJSON_AddStringToObject(o, "id", devid_get());
     cJSON_AddStringToObject(o, "imei", devid_imei());
     if (iccid && iccid[0]) cJSON_AddStringToObject(o, "iccid", iccid);
+#if STIM_TEST
+    cJSON_AddStringToObject(o, "fw", CT_FW_VERSION "+stimtest");   /* 一眼看出这台跑的是电击测试固件 */
+#else
     cJSON_AddStringToObject(o, "fw", CT_FW_VERSION);
+#endif
     cJSON_AddStringToObject(o, "hw", CT_HW_NAME);
     cJSON_AddNumberToObject(o, "boot", devid_boot_count());
     cJSON_AddStringToObject(o, "reset", reset_str());
@@ -266,6 +274,9 @@ static char *build_status(const char *iccid)
 
 #if CT_GNSS_DIAG
     gnss_diag_add_status(o);                           /* "diag": 诊断进行中 / 最近一次的汇总 */
+#endif
+#if STIM_TEST
+    stim_test_add_status(o);                           /* "stim_test": 电击测试累计 + 最近一轮（只有测试固件，跑过才有） */
 #endif
 
     char *s = cJSON_PrintUnformatted(o);
@@ -332,6 +343,11 @@ static char *build_telemetry(const ct_report_t *r, int rssi_dbm, uint32_t seq)
     cJSON_AddBoolToObject(o, "stim", ct_stim_effective());
 
     fence_run_add_json(o);    /* "fence": {st, d_m, src, ver}；没有生效的围栏就没有 */
+
+#if STIM_TEST
+    cJSON_AddTrueToObject(o, "test");                  /* 测试固件发的上报都带这个标记 */
+    if (r->reason == CT_REASON_STIM_TEST) stim_test_add_round(o);   /* "stim_test": 这一轮的明细 */
+#endif
 
     char *s = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
@@ -606,6 +622,14 @@ int ct_link_service(void)
     int n = link_take_downlinks();
     if (n < 0 || !mqtt_conn_alive()) { s_link_open = false; return -1; }
     return n;
+}
+
+bool ct_link_send_status(void)
+{
+    if (!s_link_open) return false;
+    bool ok = link_publish_status();
+    if (!ok) s_link_open = false;
+    return ok;
 }
 
 void ct_link_close(void)

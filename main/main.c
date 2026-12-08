@@ -26,6 +26,7 @@
 #include "power_test.h"
 #include "recv_test.h"
 #include "buzzer_test.h"
+#include "stim_test.h"
 
 static const char *TAG = "APP";
 
@@ -69,6 +70,13 @@ void app_main(void)
     /* 蜂鸣器测试固件（buzzer_test.h）：单击 IO0 切换「报警节奏 / 常开 / 全关」 */
     gpio_init();
     buzzer_test_start();
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+#elif STIM_TEST
+    /* 电击测试固件（STIM_TEST.md）：单击 IO0 arm，双击跑一轮「报警 10 s → 10 连发 → 检查各部件」 */
+    gpio_init();
+    stim_test_start();
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));
     }

@@ -21,6 +21,7 @@ idf_component_register(
               "power_test.c"
               "recv_test.c"
               "buzzer_test.c"
+              "stim_test.c"
        INCLUDE_DIRS ""
 )
 

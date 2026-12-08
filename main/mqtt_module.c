@@ -977,6 +977,16 @@ bool mqtt_conn_alive(void)
 
 uint32_t mqtt_ri_at_last_drain(void) { return s_ri_at_query; }
 
+/* 发一条查询类 AT，把整段回复（到 OK / ERROR 为止）拷进 out。返回字节数。STIM_TEST 的健康检查用 */
+int mqtt_at_query(const char *cmd, char *out, int out_sz, uint32_t timeout_ms)
+{
+    int n = at_collect(cmd, timeout_ms);
+    if (out && out_sz > 0) {
+        snprintf(out, (size_t)out_sz, "%s", s_recv_buf);
+    }
+    return n;
+}
+
 bool mqtt_subscribe_collect(const char *const topics[], int n_topics,
                             uint32_t window_ms, mqtt_recv_cb_t cb)
 {
