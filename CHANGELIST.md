@@ -4,6 +4,43 @@
 
 ---
 
+## 0.6.2-p1（2026-12-07，未编译 / 未上板）—— 警戒区和报警期间模组在线待命（方案 2）
+
+设计见 `FENCE_LOGIC.md` §5、§6。依据：`POWER_TEST.md`（模组睡眠 + 在网约 +16 mA）、`RECV_TEST.md`（缓存接收、RI 唤醒）。
+
+### 行为变化
+
+| 场景 | 0.6.1 | 0.6.2 |
+|---|---|---|
+| 警戒区（W 以内 / 界外） | 每条上报单独联网一次（约 15 s） | 进警戒就联网并保持，上报立刻发；下行约 1 s 收到 |
+| 报警在动 | 0~20 min 连续警戒，每 5 min 报位置 | 警戒 + 在线，每 30 s 报位置 |
+| 报警静止 | 20 min~2 h 每 2 min 一小段；2 h 后每 10 min | 静止 120 s 后关 GNSS、模组再在线 10 min（RI 叫醒处理下行）；之后关模组，每 10 min 醒来警戒 60 s + 上报 |
+| 报警 + 电池 < 3.50 V | 同上 | 不在线，警戒 60 s / 睡 60 s，定期位置每 5 min |
+| 上报排队 | 1 个槽，新的覆盖旧的 | 16 条队列，同一次连接发完；满了先丢非状态变化 |
+
+### 改动
+
+| 文件 | 改动 |
+|---|---|
+| `mqtt_module.c` | 上报任务改成队列 + 长连接（`link_hold()`、`link_wait_idle()`；在线时模组 `AT+QSCLK=1` + DTR 高，RI 有动静就读下行、查连接，断了重连）；`fence_watch_run()` 加一小段参数、报警静止退出、不再自己等上报；新报警流程 `alarm_cycle()` / `alarm_after_watch()` / `alarm_hold()`；警戒区进警戒时打开在线待命 |
+| `ct_proto.c` | 长连接 `ct_link_open/publish/service/close()`：连上时发 status，之后每条只发 telemetry；收到新下行补 status、需要时拉围栏 |
+| `fence_run.c` | 去掉报警三段（`fence_run_alarm_phase()` 只剩 0/1）；`fence_run_set_alarm_cap()` / `fence_run_set_alarm_rpt_s()`；`fence_alarm_light_sleep()` 加 RI 唤醒、返回唤醒原因、light sleep 期间保持引脚 |
+| `gpio_module.c` | `modem_dtr_set()`（IO40 切 GPIO）、`light_sleep_keep_pins()` |
+| `mqtt_module.c` | `mqtt_conn_alive()`、`mqtt_ri_at_last_drain()` |
+| `hardware_config.h` | `0.6.2-p1`；新增 `CT_ALARM_MOVE_RPT_S 30`、`CT_ALARM_HOLD_S 600`、`CT_ALARM_STILL_FIX_S 600`、`CT_ALARM_LOWBAT_OFF_S 60`、`CT_ALARM_LOWBAT_RPT_S 300`、`CT_UPLOAD_QUEUE 16`、`CT_LINK_RETRY_S 30`；删除 `CT_ALARM_CONT_MIN`、`CT_ALARM_DUTY_*`、`CT_ALARM_LATE_FIX_S`、`CT_ALARM_RPT_S` |
+| FleetManager | 每只上报记录 200 → 1000 条（`MAX_HISTORY`；GPS 轨迹读 1000，Cattle 页仍读 200） |
+
+协议不变（不加字段）。
+
+### 上板修正（12-07 天台测试后）
+
+| 问题 | 原因 | 修改 |
+|---|---|---|
+| 报警时盒子没动，放下约 2 min 后灯不闪了，再过约 2 min 又闪；上报里 GNSS `@` 无故归零 | ① 进在线等待时重新布防加速度计，高通滤波没稳锁了个假中断 → 刚睡就当成「动了」回到警戒；② light sleep 开头停了醒着时的闪灯定时器，没睡满就回到醒着时没重新打开 | ① 在线等待不再重新布防，只清锁存；刚睡 2 s 内的中断清掉再睡一次，第二次才算动了；报警深睡前也先等 1 s 再清锁存。② light sleep 结束时还在报警就重新打开闪灯定时器 |
+| 报警期间 alarm 和 motion 交替出现，间隔忽长忽短 | 警戒里的 motion 上报照发，motion 也会重置报警 30 s 计时 | 报警期间不单独发 motion；alarm / fence 上报带 `act.event` = `motion`（最近 10 s 动过）/ `still`。警戒区（未报警）的 motion 照旧 |
+
+---
+
 ## 0.6.1-p1（2026-12-07）—— 下行改用 MQTT 缓存接收
 
 依据：`RECV_TEST.md`（EG800K 实测：5 个缓存位置、读出格式、睡眠期间存得住、789 B 长消息完整、

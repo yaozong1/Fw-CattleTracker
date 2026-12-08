@@ -381,3 +381,27 @@ void modem_ri_init(void)
 }
 
 uint32_t modem_ri_edges(void) { return s_ri_edges; }
+
+/* ---------------- 模组 DTR（IO40，0.6.2） ---------------- */
+void modem_dtr_set(int level)
+{
+    static bool s_pad_ok;
+    if (!s_pad_ok) {
+        esp_rom_gpio_pad_select_gpio(MODEM_DTR_PIN);     /* IO40 默认 JTAG MTDO（CLAUDE.md 5.7） */
+        gpio_set_pull_mode(MODEM_DTR_PIN, GPIO_FLOATING);
+        s_pad_ok = true;
+    }
+    gpio_set_level(MODEM_DTR_PIN, level);                /* 先写电平再切方向（CLAUDE.md 5.1） */
+    gpio_set_direction(MODEM_DTR_PIN, GPIO_MODE_INPUT_OUTPUT);
+    gpio_set_level(MODEM_DTR_PIN, level);
+}
+
+void light_sleep_keep_pins(void)
+{
+    const int pins[] = { MODEM_EN_PIN, MODEM_RESET_PIN, QT_POWER_PIN, MODEM_DTR_PIN, MODEM_UART_TX_PIN,
+                         GNSS_EN_PIN, GNSS_RST_PIN, GNSS_UART_TX, LED_CONN_PIN, LED_ESP_PIN,
+                         FENCE_CHARGE_EN_PIN, FENCE_TRIG_PIN, FENCE_12V_EN_PIN, FENCE_5V_ISO_EN_PIN,
+                         BUTTON_PIN, MODEM_RI_PIN, MOTION_SENSOR_INT1_PIN };
+    for (size_t k = 0; k < sizeof(pins) / sizeof(pins[0]); ++k) gpio_sleep_sel_dis(pins[k]);
+    gpio_set_pull_mode(BUTTON_PIN, GPIO_PULLUP_ONLY);
+}

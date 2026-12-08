@@ -25,6 +25,7 @@
 #include "fence_run.h"
 #include "power_test.h"
 #include "recv_test.h"
+#include "buzzer_test.h"
 
 static const char *TAG = "APP";
 
@@ -61,6 +62,13 @@ void app_main(void)
     /* MQTT 缓存接收测试固件（RECV_TEST.md）：单击 IO0 在「MCU 醒着」和「MCU + 模组都睡」之间切换 */
     gpio_init();
     recv_test_start();
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+#elif BUZZER_TEST
+    /* 蜂鸣器测试固件（buzzer_test.h）：单击 IO0 切换「报警节奏 / 常开 / 全关」 */
+    gpio_init();
+    buzzer_test_start();
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));
     }

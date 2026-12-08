@@ -16,6 +16,7 @@
 #include "hardware_config.h"
 #include "ct_config.h"
 #include "ct_proto.h"
+#include "gpio_module.h"
 
 static const char *TAG = "FENCE";
 
@@ -36,6 +37,9 @@ RTC_DATA_ATTR static uint8_t  s_rpt_code;     /* 最近一次上报出去的状�
 RTC_DATA_ATTR static uint32_t s_watch_win_t0; /* 警戒预算的计时窗口起点 */
 RTC_DATA_ATTR static uint32_t s_watch_used_s; /* 本窗口里已警戒的秒数（报警期间不计） */
 RTC_DATA_ATTR static uint8_t  s_susp_still_n; /* 疑似出界 + 静止时已经额外醒来定位的次数 */
+/* ---- 0.6.2：报警期间的节奏由 mqtt_module 的报警流程设置 ---- */
+RTC_DATA_ATTR static uint32_t s_alarm_cap_s;  /* 报警期间这一觉最多睡几秒（0 = CT_ALARM_STILL_FIX_S） */
+RTC_DATA_ATTR static uint32_t s_alarm_rpt_iv; /* 报警期间定期位置的间隔（0 = CT_ALARM_MOVE_RPT_S） */
 
 /* ---- 本轮 ---- */
 static fence_eval_t       s_eval;
@@ -289,13 +293,10 @@ bool fence_run_want_watch(double d, float vbat)
     const char *why = "";
     const char *src;
     const ct_fence_t *f = ct_fence_effective(&src);
-    int ph = fence_run_alarm_phase();
     if (!f) {
         why = "没有围栏";
-    } else if (ph == 1) {
-        want = true; why = "报警第一段";
-    } else if (ph >= 2) {
-        want = true; why = "报警第二 / 三段：一小段警戒";
+    } else if (fence_run_alarm()) {
+        want = true; why = "报警中";
     } else {
         uint16_t w = f->w_m ? f->w_m : f->u_m;
         bool near = d < (double)w || s_sm.st == FENCE_ST_SUSPECT;
@@ -343,14 +344,14 @@ uint32_t fence_run_alarm_age_s(void)
     return ct_mono_s() - s_sm.alarm_t0;
 }
 
+/* 0.6.2 起报警不再按时长分段（见 hardware_config.h「报警期间」），这里只剩 0 / 1 给日志用 */
 int fence_run_alarm_phase(void)
 {
-    if (!fence_run_alarm()) return 0;
-    uint32_t age = fence_run_alarm_age_s();
-    if (age < (uint32_t)CT_ALARM_CONT_MIN * 60U) return 1;
-    if (age < (uint32_t)CT_ALARM_DUTY_MIN * 60U) return 2;
-    return 3;
+    return fence_run_alarm() ? 1 : 0;
 }
+
+void fence_run_set_alarm_cap(uint32_t s)    { LOCK(); s_alarm_cap_s = s;  UNLOCK(); }
+void fence_run_set_alarm_rpt_s(uint32_t s)  { LOCK(); s_alarm_rpt_iv = s; UNLOCK(); }
 
 uint32_t fence_run_sleep_cap_s(bool latched)
 {
@@ -359,11 +360,9 @@ uint32_t fence_run_sleep_cap_s(bool latched)
     const char *src;
     const ct_fence_t *f = ct_fence_effective(&src);
     switch (fence_run_alarm_phase()) {
-        case 1:
-        case 2:  /* 醒来进一小段警戒（最多 CT_ALARM_SEG_S），加上睡的时间凑成 CT_ALARM_DUTY_PERIOD_S 一轮 */
-            cap = CT_ALARM_DUTY_PERIOD_S > CT_ALARM_SEG_S + 10 ? CT_ALARM_DUTY_PERIOD_S - CT_ALARM_SEG_S : 10;
+        case 1:  /* 报警：报警流程定的（静止后每 10 min 看一次 / 电池低时 60 s） */
+            cap = s_alarm_cap_s ? s_alarm_cap_s : CT_ALARM_STILL_FIX_S;
             break;
-        case 3:  cap = CT_ALARM_LATE_FIX_S; break;
         default:
             /* 疑似出界、牛不动（长睡 A）：原来要等下一次走动 / 心跳才再看，
              * 现在额外每 CT_SUSPECT_STILL_S 秒醒来定位一次，最多 CT_SUSPECT_STILL_MAX 次 */
@@ -391,13 +390,7 @@ bool fence_run_need_fix(void)
     bool r = false;
     if (ct_fence_key() == 0) goto out;
     if (fence_sm_need_fix(&s_sm)) { r = true; goto out; }      /* 确认中 / 回来确认中 */
-    uint32_t since = ct_mono_s() - s_last_fix_s;
-    switch (fence_run_alarm_phase()) {
-        case 1:
-        case 2:  r = true; break;                              /* 每次醒来都定位（醒的间隔由 sleep cap 控制） */
-        case 3:  r = s_last_fix_s == 0 || since + 30 >= CT_ALARM_LATE_FIX_S; break;
-        default: break;
-    }
+    if (fence_run_alarm()) r = true;                           /* 报警：每次醒来都定位（醒的间隔由 sleep cap 控制） */
 out:
     UNLOCK();
     return r;
@@ -410,7 +403,8 @@ int fence_run_report_due(void)
     if (ct_fence_key() != 0) {
         uint8_t sent = s_post_valid ? s_post_code : s_rpt_code;   /* 已投递还没出结果的按已报算，不重复投 */
         if (state_code() != sent) r = 1;
-        else if (fence_run_alarm() && ct_mono_s() - s_alarm_rpt_s >= CT_ALARM_RPT_S) r = 2;
+        else if (fence_run_alarm() &&
+                 ct_mono_s() - s_alarm_rpt_s >= (s_alarm_rpt_iv ? s_alarm_rpt_iv : CT_ALARM_MOVE_RPT_S)) r = 2;
     }
     UNLOCK();
     return r;
@@ -488,32 +482,38 @@ static int64_t to_edge(int64_t t, int64_t on_ms, int64_t period)
     return (ph < on_ms) ? (on_ms - ph) : (period - ph);
 }
 
-uint32_t fence_alarm_light_sleep(uint32_t seconds, bool stop_on_motion)
+int fence_alarm_light_sleep(uint32_t seconds, bool stop_on_motion, bool stop_on_ri, uint32_t *used_s)
 {
     buzzer_awake(false);
+    light_sleep_keep_pins();             /* 0.6.2：模组供电 / DTR / GNSS 供电等在 light sleep 里保持（默认会被隔离） */
 
     gpio_set_direction(MOTION_SENSOR_INT1_PIN, GPIO_MODE_INPUT);
     gpio_pullup_dis(MOTION_SENSOR_INT1_PIN);
     gpio_pulldown_dis(MOTION_SENSOR_INT1_PIN);
-    if (stop_on_motion) {
-        gpio_wakeup_enable(MOTION_SENSOR_INT1_PIN, GPIO_INTR_HIGH_LEVEL);
-        esp_sleep_enable_gpio_wakeup();
+    if (stop_on_motion) gpio_wakeup_enable(MOTION_SENSOR_INT1_PIN, GPIO_INTR_HIGH_LEVEL);
+    uint32_t ri0 = modem_ri_edges();
+    if (stop_on_ri) {
+        gpio_intr_disable(MODEM_RI_PIN);                           /* 低电平唤醒期间别让中断一直进 */
+        gpio_wakeup_enable(MODEM_RI_PIN, GPIO_INTR_LOW_LEVEL);
     }
+    if (stop_on_motion || stop_on_ri) esp_sleep_enable_gpio_wakeup();
 
-    ESP_LOGW(TAG, "报警中：light sleep 最多 %lu s（CONN_LED 闪、ESP_LED 模拟蜂鸣器）%s",
-             (unsigned long)seconds, stop_on_motion ? "，动一下就提前醒" : "");
+    ESP_LOGW(TAG, "报警中：light sleep 最多 %lu s（CONN_LED 闪、ESP_LED 模拟蜂鸣器）%s%s",
+             (unsigned long)seconds, stop_on_motion ? "，动一下就提前醒" : "",
+             stop_on_ri ? "，模组在线、来下行（RI）就醒" : "");
     uart_wait_tx_idle_polling(CONFIG_ESP_CONSOLE_UART_NUM);
 
     const int64_t t0  = esp_timer_get_time();
     const int64_t end = t0 + (int64_t)seconds * 1000000LL;
     const int64_t buz_period = CT_ALARM_BUZ_ON_MS + CT_ALARM_BUZ_OFF_MS;
     int64_t last_yield = t0;
-    bool moved = false;
+    int why = 0;
 
     while (1) {
         int64_t now = esp_timer_get_time();
         if (now >= end) break;
-        if (stop_on_motion && gpio_get_level(MOTION_SENSOR_INT1_PIN)) { moved = true; break; }
+        if (stop_on_motion && gpio_get_level(MOTION_SENSOR_INT1_PIN)) { why = 1; break; }
+        if (stop_on_ri && (gpio_get_level(MODEM_RI_PIN) == 0 || modem_ri_edges() != ri0)) { why = 2; break; }
 
         int64_t ms = (now - t0) / 1000;
         gpio_set_level(LED_CONN_PIN, (ms % CT_ALARM_CONN_PERIOD_MS) < CT_ALARM_CONN_ON_MS ? 1 : 0);
@@ -538,11 +538,19 @@ uint32_t fence_alarm_light_sleep(uint32_t seconds, bool stop_on_motion)
 
     gpio_set_level(LED_CONN_PIN, 0);
     gpio_set_level(LED_ESP_PIN, 0);
-    if (stop_on_motion) {
-        gpio_wakeup_disable(MOTION_SENSOR_INT1_PIN);
-        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    if (stop_on_motion) gpio_wakeup_disable(MOTION_SENSOR_INT1_PIN);
+    if (stop_on_ri) {
+        gpio_wakeup_disable(MODEM_RI_PIN);
+        gpio_set_intr_type(MODEM_RI_PIN, GPIO_INTR_NEGEDGE);
+        gpio_intr_enable(MODEM_RI_PIN);
     }
+    if (stop_on_motion || stop_on_ri) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
     uint32_t used = (uint32_t)((esp_timer_get_time() - t0) / 1000000LL);
-    ESP_LOGI(TAG, "light sleep 结束：%lu s%s", (unsigned long)used, moved ? "（加速度计中断）" : "");
-    return used;
+    if (used_s) *used_s = used;
+    static const char *const names[] = { "到时间", "加速度计中断", "RI（来下行）" };
+    ESP_LOGI(TAG, "light sleep 结束：%lu s（%s）", (unsigned long)used, names[why]);
+    /* 0.6.2：开头停掉了醒着时的闪灯定时器。以前睡完一定深睡重启、重启时再打开；
+     * 现在报警在线等待里被叫醒会直接回到醒着的警戒，不重新打开就不闪了 */
+    if (fence_run_alarm()) buzzer_awake(true);
+    return why;
 }

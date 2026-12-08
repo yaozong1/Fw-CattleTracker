@@ -496,3 +496,122 @@ bool ct_publish_status(void)
     }
     return false;
 }
+
+/* ======================= 0.6.2：长连接（在线待命） =======================
+ * 警戒区 / 报警期间模组不断线：连一次，之后每条上报只发 telemetry；下行靠缓存接收 + RI。
+ * 只在后台上报任务（mqtt_module.c uploader）里调用，那里拿着模组总线锁。模组必须已开机、醒着（DTR 低）。
+ *   ct_link_open()      注网 → 连 broker → 分批订阅 + 读缓存 → 需要时拉围栏 → status
+ *   ct_link_publish()   读一次缓存（有新下行就补发 status）→ telemetry
+ *   ct_link_service()   只读缓存 / 补 status / 看连接还在不在（RI 叫醒或定时）
+ *   ct_link_close()     最后读一次缓存 → 断开 */
+static bool s_link_open;
+static char s_link_iccid[24];
+
+static void link_fetch_fence_if_needed(void)
+{
+    bool need_id = false, need_all = false;
+    ct_fence_fetch_needed(&need_id, &need_all);
+    if (!need_id && !need_all) return;
+    const char *fs[2];
+    int nf = 0;
+    if (need_id)  fs[nf++] = s_t_fence;
+    if (need_all) fs[nf++] = CT_TOPIC_ALL_FENCE;
+    if (!mqtt_subscribe_collect(fs, nf, CT_DOWNLINK_WAIT_MS, on_downlink)) {
+        ESP_LOGW(TAG, "拉取围栏失败，下次再试");
+    }
+    if (mqtt_recv_is_buffered()) mqtt_unsubscribe(fs, nf);
+}
+
+static bool link_publish_status(void)
+{
+    char topic[64];
+    char *st = build_status(s_link_iccid);
+    if (!st) return false;
+    topic_of(topic, sizeof(topic), "status");
+    ESP_LOGI(TAG, "%s  %s", topic, st);
+    bool ok = mqtt_publish_ex(topic, st, 1, true);
+    cJSON_free(st);
+    return ok;
+}
+
+/* 读缓存；读到了东西：需要时拉围栏、对齐围栏状态、补发 status。返回读出的条数，-1 = status 发失败 */
+static int link_take_downlinks(void)
+{
+    int n = mqtt_drain_downlinks(on_downlink);
+    if (n <= 0) return n;
+    link_fetch_fence_if_needed();
+    fence_run_sync();                 /* 换了围栏 → 判定状态清零；警戒里下一秒按新围栏判 */
+    return link_publish_status() ? n : -1;
+}
+
+bool ct_link_is_open(void) { return s_link_open; }
+
+bool ct_link_open(void)
+{
+    s_link_open = false;
+    for (int attempt = 1; attempt <= MQTT_SEND_MAX_RETRY; ++attempt) {
+        ESP_LOGI(TAG, "长连接：建立 第 %d/%d 次", attempt, MQTT_SEND_MAX_RETRY);
+        if (!mqtt_init_network()) continue;
+        if (!time_is_fresh()) {
+            ESP_LOGI(TAG, "时间：%s", time_from_modem() ? "已用模组网络时间校准" : "模组没有网络时间");
+        }
+        modem_get_iccid(s_link_iccid, sizeof(s_link_iccid));
+        if (!mqtt_connect_broker()) continue;
+
+        topic_of(s_t_cfg, sizeof(s_t_cfg), "config");
+        topic_of(s_t_stim, sizeof(s_t_stim), "stim");
+        topic_of(s_t_diag, sizeof(s_t_diag), "diag");
+        topic_of(s_t_fver, sizeof(s_t_fver), "fence_ver");
+        topic_of(s_t_fence, sizeof(s_t_fence), "fence");
+        const char *subs[] = { s_t_cfg, s_t_stim, CT_TOPIC_ALL_STIM, s_t_diag, s_t_fver, CT_TOPIC_ALL_FENCE_VER };
+        if (!mqtt_subscribe_collect(subs, 6, CT_DOWNLINK_WAIT_MS, on_downlink)) {
+            ESP_LOGW(TAG, "长连接：订阅失败，重来");
+            mqtt_disconnect_broker();
+            continue;
+        }
+        link_fetch_fence_if_needed();
+        mqtt_drain_downlinks(on_downlink);
+        fence_run_sync();
+        if (!link_publish_status()) {
+            mqtt_disconnect_broker();
+            continue;
+        }
+        s_link_open = true;
+        ESP_LOGW(TAG, "长连接：已建立（%s）", mqtt_recv_is_buffered() ? "缓存接收" : "直接接收 —— 在线待命时可能收不到下行");
+        return true;
+    }
+    ESP_LOGW(TAG, "长连接：建立失败");
+    return false;
+}
+
+bool ct_link_publish(const ct_report_t *r, uint32_t *seq)
+{
+    if (!s_link_open) return false;
+    if (*seq == 0) *seq = next_seq();     /* 重试沿用同一个序号，后台按 (id, boot, seq) 去重 */
+    if (link_take_downlinks() < 0) { s_link_open = false; return false; }
+    char topic[64];
+    char *tm = build_telemetry(r, modem_get_csq_dbm(NULL), *seq);
+    if (!tm) return false;
+    topic_of(topic, sizeof(topic), "telemetry");
+    ESP_LOGI(TAG, "%s  %s", topic, tm);
+    bool ok = mqtt_publish_ex(topic, tm, 1, false);
+    cJSON_free(tm);
+    if (!ok) s_link_open = false;         /* 发不出去：当作断了，后台任务会重连 */
+    return ok;
+}
+
+int ct_link_service(void)
+{
+    if (!s_link_open) return -1;
+    int n = link_take_downlinks();
+    if (n < 0 || !mqtt_conn_alive()) { s_link_open = false; return -1; }
+    return n;
+}
+
+void ct_link_close(void)
+{
+    if (s_link_open) link_take_downlinks();
+    mqtt_disconnect_broker();
+    s_link_open = false;
+    ESP_LOGW(TAG, "长连接：已断开");
+}

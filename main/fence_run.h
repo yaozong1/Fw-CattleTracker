@@ -45,8 +45,8 @@ void     fence_run_note_reported(void);     /* 上报成功后调用 */
 void     fence_run_conn_blink(bool on);     /* 醒着时 CONN_LED 也按报警节奏闪 */
 
 /* ---- 0.6.0：警戒模式（FENCE_LOGIC.md）---- */
-/* 快速定位之后要不要进警戒：d < W 或在界外（疑似 / 报警第一段），预算没用完，电池够（vbat<=0 不判电池）。
- * 报警期间不看预算和电池：第一段一直警戒，第二、三段每次醒来警戒一小段（CT_ALARM_SEG_S） */
+/* 快速定位之后要不要进警戒：d < W 或在界外（疑似），预算没用完，电池够（vbat<=0 不判电池）。
+ * 报警期间一律警戒（节奏由 mqtt_module.c 的报警流程定，0.6.2） */
 bool     fence_run_want_watch(double d, float vbat);
 /* 警戒中每秒调用一次：用最近几秒的中位位置推进状态机。gnss_on_s = GNSS 这次开了多久 */
 fence_eval_t fence_run_watch_eval(double lat, double lng, float gnss_on_s);
@@ -71,6 +71,10 @@ void fence_run_add_json(cJSON *o);
 /* 报警期间代替 deep sleep：light sleep 最多 seconds 秒，期间按节奏闪灯。
  * stop_on_motion = true 时 IO17（加速度计锁存中断）变高就提前结束（对应 ext1 的长睡）。
  * 返回实际睡了多少秒。结束时两颗灯都灭。 */
-uint32_t fence_alarm_light_sleep(uint32_t seconds, bool stop_on_motion);
+/* 报警期间的 light sleep（灯照闪）。返回 0 到时间 / 1 加速度计中断 / 2 RI（模组吐了通知，可能来了下行） */
+int fence_alarm_light_sleep(uint32_t seconds, bool stop_on_motion, bool stop_on_ri, uint32_t *used_s);
+/* 0.6.2：报警流程设置这一觉最多睡多久、定期位置间隔（0 = 默认） */
+void fence_run_set_alarm_cap(uint32_t s);
+void fence_run_set_alarm_rpt_s(uint32_t s);
 
 #endif /* FENCE_RUN_H */

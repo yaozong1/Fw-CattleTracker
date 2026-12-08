@@ -20,6 +20,7 @@ idf_component_register(
               "fence_run.c"
               "power_test.c"
               "recv_test.c"
+              "buzzer_test.c"
        INCLUDE_DIRS ""
 )
 

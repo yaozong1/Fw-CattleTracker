@@ -133,7 +133,7 @@ acknowledgement of what the device is now running.
 | `ts_src` | string | `gnss` (from RMC date+time this cycle) · `net` (modem network time this cycle) · `rtc` (device clock, set by an earlier `gnss`/`net` sync and kept running through deep sleep) · `none` (never synced since power-on) |
 | `boot` | int | Power-on counter (NVS). Increments on every cold boot / reset, not on deep-sleep wake |
 | `seq` | int | Message counter within this `boot`, starts at 1. Dedup key = (`id`, `boot`, `seq`) |
-| `reason` | string | `motion` · `heartbeat` · `boot` (first report after power-on) · `manual` (IO0 double-click) · `fence` (fence alarm entered or cleared, §5.4; before 0.6.0 also on `returning`) · `alarm` (fw ≥ 0.5.6: periodic position while alarming, every 5 min) |
+| `reason` | string | `motion` · `heartbeat` · `boot` (first report after power-on) · `manual` (IO0 double-click) · `fence` (fence alarm entered or cleared, §5.4; before 0.6.0 also on `returning`) · `alarm` (fw ≥ 0.5.6: periodic position while alarming; fw ≥ 0.6.2: every 30 s while the animal moves, every 10 min while still, every 5 min on low battery) |
 | `gps` | object \| `null` | `null` when no fix was obtained this cycle |
 | `gps.lat` / `gps.lng` | number | degrees |
 | `gps.alt` | number | metres above MSL (from GGA); omitted if unavailable |
@@ -381,7 +381,7 @@ Only the latest pending report is kept (a newer one replaces one that has not st
 | When | `reason` |
 |---|---|
 | alarm entered / cleared | `fence` |
-| every 5 min while alarming | `alarm` |
+| periodically while alarming (fw ≥ 0.6.2: 30 s moving / 10 min still / 5 min low battery) | `alarm` |
 | in watch mode, moving and `motion_min_s` due | `motion` |
 | heartbeat due | `heartbeat` |
 

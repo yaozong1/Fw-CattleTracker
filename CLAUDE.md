@@ -57,7 +57,12 @@ ESP32-S3 牛羊项圈：GNSS 定位 + LTE 上报 + 电子围栏高压块。
   出货时 `CT_GNSS_DIAG=0` 连同诊断一起去掉。
 - **0.5.4-p1（12-03 晚）**：透传里电脑发 `ESC ESC "CTRST" CR` → 固件给 RESET_N 120 ms 脉冲。`gnss_console.py --exp` 默认用
   「CFG-SLEEP Backup → 等 --gap 秒 → RESET 唤醒」做每次唤醒，和项圈平时一样（`--wake hot` 改回软件热启动）。
-- **0.6.1-p1（12-07，未编译）**：下行改用 MQTT **缓存接收**（依据 `RECV_TEST.md`），正常流程的行为不变。
+- **0.6.2-p1（12-07，未编译 / 未上板）**：警戒区和报警期间**模组在线待命**（方案 2）。详见 `CHANGELIST.md`、`FENCE_LOGIC.md` §5、§6。
+  - 上报任务：16 条队列 + 长连接（`link_hold()`）；在线时模组 QSCLK=1 + DTR 高，RI 有动静就读下行
+  - 报警：在动 = 警戒 + 在线 + 30 s 报位置；静止 120 s → 关 GNSS、light sleep、模组再在线 10 min（RI / 运动叫醒）；
+    之后关模组每 10 min 醒来警戒 60 s；电池 < 3.50 V 不在线、60 s 开 / 60 s 关
+  - light sleep 前 `light_sleep_keep_pins()`：默认 GPIO 在 sleep 时隔离，模组供电脚浮空会掉电
+- **0.6.1-p1（12-07，上板回归通过）**：下行改用 MQTT **缓存接收**（依据 `RECV_TEST.md`），正常流程的行为不变。
   - 每次连接前设 `AT+QMTCFG="recv/mode",0,1,1`；设不上这一轮退回 0.6.0 直接接收（不算连接失败）。`CT_RECV_BUFFERED=0` 整体退回。
   - 订阅按 4 + 2 分批，每批 SUBACK 后等 `CT_SUB_SETTLE_MS`（1 s）→ `mqtt_drain_downlinks()` 读到空为止；
     drain 时 5 个位置全满 → 按同样批次重新订阅一次（模组满了静默丢新来的，重订拿最新 retained）。

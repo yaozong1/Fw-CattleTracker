@@ -18,7 +18,7 @@ typedef enum {
     CT_REASON_HEARTBEAT,
     CT_REASON_MANUAL,
     CT_REASON_FENCE,          /* 围栏状态变了：出界报警 / 开始回来（returning）/ 解除（协议 v1.1） */
-    CT_REASON_ALARM,          /* 报警期间的定期位置（0.5.6，默认每 5 min） */
+    CT_REASON_ALARM,          /* 报警期间的定期位置（0.6.2：在动 30 s / 静止 10 min / 电池低 5 min） */
 } ct_reason_t;
 
 typedef struct {
@@ -50,6 +50,13 @@ bool        ct_report(const ct_report_t *r);
 
 /* 只发一条 status（GNSS 诊断开始 / 结束时用）。模组必须已经开机 */
 bool        ct_publish_status(void);
+
+/* 0.6.2 长连接（在线待命），只在后台上报任务里用：见 ct_proto.c */
+bool        ct_link_open(void);
+bool        ct_link_is_open(void);
+bool        ct_link_publish(const ct_report_t *r, uint32_t *seq);   /* *seq = 0 时取新序号 */
+int         ct_link_service(void);                                  /* 读下行；-1 = 连接断了 */
+void        ct_link_close(void);
 
 const char *ct_reason_str(ct_reason_t r);
 

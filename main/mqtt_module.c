@@ -23,6 +23,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_sleep.h"
+#include "esp_attr.h"
 #include "driver/rtc_io.h"
 
 static const char *TAG = "MQTT";
@@ -551,6 +552,8 @@ bool mqtt_init_network(void)
  * 由 mqtt_drain_downlinks() 用 AT+QMTRECV 读出来。见 RECV_TEST.md。 */
 static bool s_recv_buffered;
 static int  s_drain_full;    /* 本次连接里 drain 时看到过「全满」的次数（溢出补救用） */
+/* 0.6.2：最后一次查缓存之前的 RI 计数。RI 计数比它大 = 之后模组又吐过通知（可能有新下行），该再读一遍 */
+static uint32_t s_ri_at_query;
 
 /* force=false：没有会话就直接返回，不发无用的 QMTDISC/QMTCLOSE。
  * force=true ：重试路径用，socket 可能半开，必须强拆。 */
@@ -879,6 +882,7 @@ int mqtt_drain_downlinks(mqtt_recv_cb_t cb)
     int total = 0;
     for (int round = 0; round < RECV_MAX_ROUNDS; ++round) {
         int slots[8];
+        s_ri_at_query = modem_ri_edges();
         at_collect("AT+QMTRECV?", 2000);
         int ns = parse_slots(slots, 8);
         if (ns <= 0) {
@@ -961,6 +965,17 @@ bool mqtt_unsubscribe(const char *const topics[], int n_topics)
     if (!ok) ESP_LOGW(TAG, "退订没收到确认（不影响：断开连接时订阅也会清掉）");
     return ok;
 }
+
+/* 0.6.2：MQTT 连接还在不在（AT+QMTCONN? → +QMTCONN: 0,3 = 已连接）。模组必须醒着（DTR 低） */
+bool mqtt_conn_alive(void)
+{
+    at_collect("AT+QMTCONN?", 1500);
+    bool ok = strstr(s_recv_buf, "+QMTCONN: 0,3") != NULL;
+    if (!ok) ESP_LOGW(TAG, "MQTT 连接已断：%s", s_recv_buf);
+    return ok;
+}
+
+uint32_t mqtt_ri_at_last_drain(void) { return s_ri_at_query; }
 
 bool mqtt_subscribe_collect(const char *const topics[], int n_topics,
                             uint32_t window_ms, mqtt_recv_cb_t cb)
@@ -1463,61 +1478,166 @@ static int cmp_dbl(const void *a, const void *b)
 
 /* 本次启动里 GNSS 是不是醒着（报警连续定位要接着用，不要再打一次 RESET） */
 static bool s_gnss_running;
+/* 0.6.2：加速度计已按「睡眠布防」配好（警戒里布防过）。报警在线等待时不再重新布防 */
+static bool s_acc_armed;
 
 
-/* ================= 0.6.0：后台上报任务 =================
- * 警戒模式里判定每秒一次，不能被一次 20~60 s 的联网卡住，所以上报交给这个任务。
- * 一个槽：新的请求直接覆盖还没开始发的那条（只有最新的有意义）；正在发的那条不受影响。
- * 发完槽里没有新请求就把模组关掉（QPOWD + 断轨）。 */
+/* ================= 后台上报任务（0.6.0 起；0.6.2 加队列和在线待命） =================
+ * 警戒模式里判定每秒一次，不能被一次 15~60 s 的联网卡住，所以上报交给这个任务。
+ *
+ * 0.6.2：
+ *   - 队列 CT_UPLOAD_QUEUE 条；满了先丢最旧的非围栏状态变化（运动 / 心跳 / 定期位置），状态变化不丢
+ *   - 同一次连接里把队列发完（以前每条都开关一次模组）
+ *   - link_hold(true)：在线待命。发完不断开，模组 AT+QSCLK=1 + DTR 高睡着、保持在网；
+ *     RI 有动静（模组吐了通知）或者别人要求时，拉低 DTR → 读缓存 → 补 status → 看连接还在不在 → 再睡。
+ *     断了就重连（失败隔 CT_LINK_RETRY_S 再试）
+ *   - link_hold(false) + upload_flush()：发完 → 断开 → QPOWD + 断轨 */
 #if ENABLE_MQTT
 typedef struct {
     ct_report_t    rp;
     track_report_t tr;
     uint8_t        fcode;     /* 投递时的围栏状态码，发成功后交回 fence_run */
+    uint32_t       seq;       /* 第一次尝试时取的序号，重试沿用 */
 } up_req_t;
 
-static up_req_t          s_up_req;
-static volatile bool     s_up_pending;
-static volatile bool     s_up_busy;
+static up_req_t          s_upq[CT_UPLOAD_QUEUE];
+static int               s_upq_head, s_upq_n;
+static volatile bool     s_up_busy;          /* 任务正在干活（发 / 读 / 连） */
+static volatile bool     s_link_hold;        /* 要求在线待命 */
+static volatile bool     s_link_locked;      /* 任务拿着模组总线锁（模组开着） */
+static volatile bool     s_link_req_service; /* 别人要求读一次下行（报警 light sleep 被 RI 叫醒） */
+static volatile bool     s_modem_asleep;     /* 模组在 QSCLK=1 + DTR 高 */
 static SemaphoreHandle_t s_up_mtx;
 static TaskHandle_t      s_up_task;
+
+static bool upq_protected(const up_req_t *q) { return q->rp.reason == CT_REASON_FENCE; }
+
+/* 模组：醒着 / 睡（在线待命）。QSCLK=1 每次开机设一次，之后只靠 DTR */
+static bool s_qsclk_set;
+static void link_modem_wake(void)
+{
+    if (!s_modem_asleep) return;
+    modem_dtr_set(0);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    s_modem_asleep = false;
+}
+static void link_modem_sleep(void)
+{
+    if (s_modem_asleep) return;
+    modem_dtr_set(0);
+    if (!s_qsclk_set) {
+        send_at_command("AT+QSCLK=1");
+        s_qsclk_set = wait_for_ok(1000);
+        if (!s_qsclk_set) ESP_LOGW("LINK", "AT+QSCLK=1 没回 OK：模组不睡（多耗电，功能不受影响）");
+    }
+    modem_dtr_set(1);
+    s_modem_asleep = true;
+}
+
+static void link_power_down(void)
+{
+    if (ct_link_is_open()) { link_modem_wake(); ct_link_close(); }
+    link_modem_wake();
+    modem_power_down_full();
+    modem_dtr_set(0);
+    s_qsclk_set = false;
+    s_modem_asleep = false;
+}
+
+static bool upq_pop(up_req_t *out)
+{
+    bool have = false;
+    xSemaphoreTake(s_up_mtx, portMAX_DELAY);
+    if (s_upq_n > 0) { *out = s_upq[s_upq_head]; have = true; }
+    xSemaphoreGive(s_up_mtx);
+    return have;
+}
+static void upq_drop_head(void)
+{
+    xSemaphoreTake(s_up_mtx, portMAX_DELAY);
+    if (s_upq_n > 0) { s_upq_head = (s_upq_head + 1) % CT_UPLOAD_QUEUE; s_upq_n--; }
+    xSemaphoreGive(s_up_mtx);
+}
+static void upq_set_head_seq(uint32_t seq)
+{
+    xSemaphoreTake(s_up_mtx, portMAX_DELAY);
+    if (s_upq_n > 0) s_upq[s_upq_head].seq = seq;
+    xSemaphoreGive(s_up_mtx);
+}
 
 static void uploader_task(void *pv)
 {
     (void)pv;
+    uint32_t retry_at = 0;               /* ct_mono_s：在线待命连不上，到这个时刻再试 */
     while (1) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        bool locked = false;
+        ulTaskNotifyTake(pdTRUE, s_link_locked ? pdMS_TO_TICKS(1000) : portMAX_DELAY);
+        s_up_busy = true;
         while (1) {
             up_req_t q;
-            xSemaphoreTake(s_up_mtx, portMAX_DELAY);
-            bool have = s_up_pending;
-            if (have) { q = s_up_req; s_up_pending = false; s_up_busy = true; }
-            xSemaphoreGive(s_up_mtx);
-            if (!have) break;
+            bool have = upq_pop(&q);
+            if (!have && !s_link_hold) break;
 
-            if (!locked) {
+            if (!s_link_locked) {
                 modem_bus_lock(portMAX_DELAY);
-                locked = true;
-                battery_snapshot_idle();            /* 模组还没上电：空载电压 */
+                s_link_locked = true;
+                battery_snapshot_idle();                 /* 模组还没上电：空载电压 */
+                seq_begin();
+                if (!modem_is_powered()) { modem_power_cycle(); step("模组开机"); }
+                modem_dtr_set(0);
+                s_modem_asleep = false;
             }
-            q.rp.vbat = s_vbat_idle;
-            seq_begin();
-            if (!modem_is_powered()) { modem_power_cycle(); step("模组开机"); }
-            bool ok = ct_report(&q.rp);
-            track_note_publish(ok);
-            fence_run_note_reported_code(q.fcode, ok);
-            if (ok) {
+            if (!ct_link_is_open()) {
+                if (s_link_hold && retry_at && ct_mono_s() < retry_at) break;   /* 在线待命：上次没连上，等一会再试 */
+                link_modem_wake();
+                if (!ct_link_open()) {
+                    retry_at = ct_mono_s() + CT_LINK_RETRY_S;
+                    if (have && !s_link_hold) {          /* 不在线待命：这条算失败，和以前一样 */
+                        track_note_publish(false);
+                        fence_run_note_reported_code(q.fcode, false);
+                        upq_drop_head();
+                        seq_report("后台上报（失败）");
+                        continue;
+                    }
+                    break;
+                }
+                retry_at = 0;
+            }
+            if (have) {
+                link_modem_wake();
+                q.rp.vbat = s_vbat_idle;
+                bool ok = ct_link_publish(&q.rp, &q.seq);
+                upq_set_head_seq(q.seq);
+                if (!ok) {
+                    ESP_LOGW("UPLOAD", "发布失败：重连后再发同一条（seq %lu）", (unsigned long)q.seq);
+                    if (!s_link_hold) {                  /* 不在线待命：再连一次，还不行就算失败 */
+                        if (ct_link_open() && ct_link_publish(&q.rp, &q.seq)) ok = true;
+                    } else {
+                        continue;                        /* 在线待命：回到上面重连，这条还在队头 */
+                    }
+                }
+                upq_drop_head();
+                track_note_publish(ok);
+                fence_run_note_reported_code(q.fcode, ok);
 #if ENABLE_DEEP_SLEEP
-                app_note_publish_ok();
+                if (ok) app_note_publish_ok();
 #endif
+                seq_report(ok ? "后台上报（成功）" : "后台上报（失败）");
+                continue;
             }
-            seq_report(ok ? "后台上报（成功）" : "后台上报（失败）");
-            s_up_busy = false;
+            /* 队列空、在线待命：有新通知 / 被要求就读一次下行，然后让模组睡 */
+            if (s_link_req_service || modem_ri_edges() != mqtt_ri_at_last_drain()) {
+                s_link_req_service = false;
+                link_modem_wake();
+                if (ct_link_service() < 0) { ESP_LOGW("LINK", "在线待命：连接断了，重连"); continue; }
+            }
+            link_modem_sleep();
+            break;
         }
-        if (locked) {
-            modem_power_down_full();
+        if (!s_link_hold && s_link_locked && s_upq_n == 0) {
+            link_power_down();
+            s_link_locked = false;
             modem_bus_unlock();
+            retry_at = 0;
         }
         s_up_busy = false;
     }
@@ -1534,39 +1654,75 @@ static void uploader_start(void)
 static void upload_post(const ct_report_t *rp, track_report_t tr)
 {
     uploader_start();
+    up_req_t q = { .rp = *rp, .tr = tr, .fcode = fence_run_state_code(), .seq = 0 };
     xSemaphoreTake(s_up_mtx, portMAX_DELAY);
-    if (s_up_pending) ESP_LOGW("UPLOAD", "上一条还没开始发，被新的 [%s] 覆盖", ct_reason_str(rp->reason));
-    s_up_req.rp = *rp;
-    s_up_req.tr = tr;
-    s_up_req.fcode = fence_run_state_code();
-    s_up_pending = true;
-    fence_run_note_posted(s_up_req.fcode);
+    if (s_upq_n == CT_UPLOAD_QUEUE) {
+        /* 满了：丢最旧的一条非状态变化；全是状态变化就丢最旧的那条 */
+        int victim = 0;
+        for (int k = 0; k < s_upq_n; ++k) {
+            if (!upq_protected(&s_upq[(s_upq_head + k) % CT_UPLOAD_QUEUE])) { victim = k; break; }
+        }
+        ESP_LOGW("UPLOAD", "队列满（%d 条），丢掉第 %d 条 [%s]", CT_UPLOAD_QUEUE, victim + 1,
+                 ct_reason_str(s_upq[(s_upq_head + victim) % CT_UPLOAD_QUEUE].rp.reason));
+        for (int k = victim; k < s_upq_n - 1; ++k) {
+            s_upq[(s_upq_head + k) % CT_UPLOAD_QUEUE] = s_upq[(s_upq_head + k + 1) % CT_UPLOAD_QUEUE];
+        }
+        s_upq_n--;
+    }
+    s_upq[(s_upq_head + s_upq_n) % CT_UPLOAD_QUEUE] = q;
+    s_upq_n++;
+    int n = s_upq_n;
+    fence_run_note_posted(q.fcode);
     xSemaphoreGive(s_up_mtx);
     track_note_report(tr, ct_mono_s());     /* 失败也记一次，和同步上报一样 */
-    ESP_LOGI("UPLOAD", "投递上报 [%s]%s", ct_reason_str(rp->reason), s_up_busy ? "（前一条还在发）" : "");
+    ESP_LOGI("UPLOAD", "投递上报 [%s]（队列 %d 条%s）", ct_reason_str(rp->reason), n,
+             s_link_locked ? "，模组在线" : "");
     xTaskNotifyGive(s_up_task);
 }
 
-/* 等后台上报全部做完（模组已关）。返回 false = 超时 */
+/* 在线待命开 / 关。开：后台马上连上并保持；关：发完就断开关模组（等 upload_flush） */
+static void link_hold(bool on)
+{
+    uploader_start();
+    if (s_link_hold != on) ESP_LOGW("LINK", "在线待命：%s", on ? "开" : "关（发完就断开）");
+    s_link_hold = on;
+    xTaskNotifyGive(s_up_task);
+}
+
+/* 后台任务闲着（队列空、不在干活；在线待命时模组已经睡下）。最多等 timeout_ms */
+static bool link_wait_idle(uint32_t timeout_ms)
+{
+    TickType_t t0 = xTaskGetTickCount();
+    while (s_up_busy || s_upq_n > 0 || (s_link_hold && s_link_locked && ct_link_is_open() && !s_modem_asleep)) {
+        if ((xTaskGetTickCount() - t0) >= pdMS_TO_TICKS(timeout_ms)) return false;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    return true;
+}
+
+static bool link_active(void) { return s_link_hold || s_link_locked; }
+
+/* 关掉在线待命，等后台上报全部做完、模组关掉。返回 false = 超时 */
 static bool upload_flush(uint32_t timeout_s)
 {
     if (!s_up_task) return true;
+    link_hold(false);
     TickType_t t0 = xTaskGetTickCount();
-    while (s_up_pending || s_up_busy) {
+    while (s_upq_n > 0 || s_up_busy || s_link_locked) {
         if ((xTaskGetTickCount() - t0) >= pdMS_TO_TICKS(timeout_s * 1000U)) {
             ESP_LOGW("UPLOAD", "等后台上报超过 %lu s，不等了", (unsigned long)timeout_s);
             return false;
         }
         vTaskDelay(pdMS_TO_TICKS(200));
     }
-    /* 任务发完到关模组之间还有一小段：拿一下总线锁确认它放手了 */
-    modem_bus_lock(portMAX_DELAY);
-    modem_bus_unlock();
     return true;
 }
 #else
 static void upload_post(const ct_report_t *rp, track_report_t tr) { (void)rp; track_note_report(tr, ct_mono_s()); }
 static bool upload_flush(uint32_t timeout_s) { (void)timeout_s; return true; }
+static void link_hold(bool on) { (void)on; }
+static bool link_wait_idle(uint32_t timeout_ms) { (void)timeout_ms; return true; }
+static bool link_active(void) { return false; }
 #endif
 
 static track_report_t tr_of(ct_reason_t r)
@@ -1587,12 +1743,13 @@ static track_report_t tr_of(ct_reason_t r)
  * pending = 进来之前这一轮本来要报的（boot / motion / heartbeat），第一次判完再投递，带上判定结果。
  * 返回 true = 最后这段时间动过（睡觉按「锁存=1」算），false = 因静止退出。 */
 #define WATCH_RING 8
-static bool fence_watch_run(TickType_t g0, const ct_report_t *pending)
+static bool fence_watch_run(TickType_t g0, const ct_report_t *pending, uint32_t seg_s)
 {
     ESP_LOGW("FENCE", "===== 警戒模式：GNSS 一直开，每秒判一次%s =====",
              fence_run_alarm() ? "（报警中）" : "");
     fence_run_set_watch(true);
     bool armed = motion_arm_for_sleep();               /* 用锁存位看「静止多久了」 */
+    s_acc_armed = armed;
     if (!armed) ESP_LOGW("FENCE", "加速度计布防失败：警戒里不判静止");
 
     struct { double la, lo; TickType_t t; } ring[WATCH_RING];
@@ -1604,6 +1761,7 @@ static bool fence_watch_run(TickType_t g0, const ct_report_t *pending)
     int deep_s = 0;
     bool posted_pending = (pending == NULL);
     bool moved = true;
+    bool saw_motion = false;                           /* 这一段里加速度计动过（报警一小段用） */
     const char *why = "?";
 
     while (1) {
@@ -1624,10 +1782,12 @@ static bool fence_watch_run(TickType_t g0, const ct_report_t *pending)
             t_poll = now;
             if (motion_poll_latch()) {
                 t_still = now;
+                saw_motion = true;
                 uint32_t ms = ct_mono_s();
                 track_note_motion(ms);
-                /* 走动中到了 motion 上报时间：照常报（定位用警戒里最新的点） */
-                if (posted_pending && track_motion_report_due(ms) && rn > 0) {
+                /* 走动中到了 motion 上报时间：照常报（定位用警戒里最新的点）。
+                 * 报警期间不单独报：alarm 已经每 30 s 带位置，在动 / 静止放在 alarm 的 act 里（0.6.2） */
+                if (posted_pending && track_motion_report_due(ms) && rn > 0 && !fence_run_alarm()) {
                     ct_report_t rp = {
                         .reason = CT_REASON_MOTION, .gnss_tried = true, .fix_ok = true, .ttff_s = -1.0f,
                         .fix = last_good, .act_event = "motion", .act_mg = -1,
@@ -1671,6 +1831,10 @@ static bool fence_watch_run(TickType_t g0, const ct_report_t *pending)
                 };
                 rp.fix.lat_deg = mla;
                 rp.fix.lon_deg = mlo;
+                /* 报警期间 alarm / fence 上报带上在不在动（最近 10 s 加速度计动过 = motion），代替单独的 motion 上报 */
+                if (alarm && armed) {
+                    rp.act_event = (now - t_still) < pdMS_TO_TICKS(10000) ? "motion" : "still";
+                }
                 int due = fence_run_report_due();
                 if (!posted_pending) {
                     /* 这一轮本来要报的那条：带上第一次判定的结果；状态变了就改成 fence */
@@ -1706,10 +1870,16 @@ static bool fence_watch_run(TickType_t g0, const ct_report_t *pending)
             }
 
             if (alarm) {
-                /* 报警第二、三段：只警戒一小段，没回来就再睡（第一段满 20 min 时也从这里出去） */
-                if (fence_run_alarm_phase() >= 2 &&
-                    (now - t_start) >= pdMS_TO_TICKS(CT_ALARM_SEG_S * 1000U)) {
-                    why = "报警中，这一段警戒到时间了"; break;
+                /* 0.6.2：一小段（报警静止后定时看 / 电池低）到时间就出去；否则静止 CT_WATCH_STILL_S 出去，
+                 * 由报警流程关 GNSS、保持模组在线 */
+                if (seg_s && (now - t_start) >= pdMS_TO_TICKS(seg_s * 1000U)) {
+                    why = "报警中，这一段警戒到时间了"; moved = saw_motion; break;
+                }
+                if (!seg_s && armed && (now - t_still) >= pdMS_TO_TICKS(CT_WATCH_STILL_S * 1000U)) {
+                    why = "报警中，静止"; moved = false; break;
+                }
+                if (!seg_s && !armed && (now - t_start) >= pdMS_TO_TICKS(CT_ALARM_HOLD_S * 1000U)) {
+                    why = "报警中，加速度计不可用，按静止处理"; moved = false; break;
                 }
             } else {
                 if (deep_s >= CT_WATCH_DEEP_S) { why = "回到 W 以外"; break; }
@@ -1741,7 +1911,7 @@ static bool fence_watch_run(TickType_t g0, const ct_report_t *pending)
         };
         upload_post(&rp, TRACK_RPT_FENCE);
     }
-    upload_flush(CT_WATCH_FLUSH_S);
+    /* 0.6.2：不在这里等上报做完 —— 调用的地方决定是保持在线（报警）还是发完断开 */
     return moved;
 }
 
@@ -1931,8 +2101,13 @@ static void enter_deep_sleep_cycle(uint32_t seconds, bool arm_ext1, uint32_t hb_
      * 原来是长睡 A（ext1 开）才在 IO17 变高时提前结束；冷却 B 本来就不理会晃动，这里也一样。 */
     const uint32_t planned_s = seconds;
     bool alarm_sleep = fence_run_alarm();
+    if (alarm_sleep && acc_armed) {
+        /* 0.6.2：刚布防时可能锁一个假中断（见 alarm_hold），等 1 s 稳定再清掉，免得一睡就被「晃醒」 */
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        motion_poll_latch();
+    }
     if (alarm_sleep) {
-        fence_alarm_light_sleep(seconds, arm_ext1 && acc_armed);
+        fence_alarm_light_sleep(seconds, arm_ext1 && acc_armed, false, NULL);
         arm_ext1 = false;
     }
 
@@ -2057,6 +2232,132 @@ static void cycle_sleep(bool latched)
 #endif
 }
 
+/* ================= 0.6.2：报警流程（方案 2，hardware_config.h「报警期间」） =================
+ *   在动：警戒（GNSS 开、每秒判）+ 模组在线，每 CT_ALARM_MOVE_RPT_S 报位置
+ *   静止 120 s：关 GNSS，light sleep（灯照闪），模组再在线 CT_ALARM_HOLD_S；RI 叫醒读下行，动了回到「在动」
+ *   在线满了还没动：关模组，每 CT_ALARM_STILL_FIX_S 醒来警戒 CT_ALARM_SEG_S + 上报，没动接着睡
+ *   电池低：不在线，警戒 CT_ALARM_SEG_S / 睡 CT_ALARM_LOWBAT_OFF_S 交替 */
+RTC_DATA_ATTR static uint8_t s_alarm_still;   /* 报警、静止、模组已关：醒来没动就只做一小段警戒 */
+
+static void gnss_on_for_watch(void)
+{
+    if (s_gnss_running) return;
+    gnss_enable(true);
+    gnss_reset_release();
+    gnss_wake_from_standby2();
+    gnss_reset_state_for_ttff();
+    s_gnss_running = true;
+}
+
+/* 报警、静止：模组在线、MCU light sleep。返回 0 到时间 / 1 动了 / 2 报警解除了 */
+static int alarm_hold(uint32_t seconds)
+{
+    ESP_LOGW("FENCE", "===== 报警中、静止：关 GNSS，模组再在线 %lu s（来下行就醒），动一下就回到警戒 =====",
+             (unsigned long)seconds);
+    /* 不重新布防：重配置的一瞬间高通滤波还没稳，会锁一个假中断、IO17 变高，刚睡下就被当成「动了」
+     * （12-07 天台：盒子没动，进在线等待马上又回到警戒，GNSS @ 归零）。
+     * 警戒里已经布防过，这里只把锁存读掉；没布防过才布防，并等 1 s 让它稳定再清一次 */
+    if (!s_acc_armed) {
+        s_acc_armed = motion_arm_for_sleep();
+        if (!s_acc_armed) ESP_LOGW("FENCE", "加速度计布防失败：这段在线期间动了也叫不醒");
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    motion_poll_latch();
+    bool ignored_early = false;                        /* 刚睡下 2 s 内的「动了」只信第二次 */
+    uint32_t left = seconds;
+    uint32_t ri_handled = modem_ri_edges();
+    while (left > 0) {
+#if ENABLE_MQTT
+        if (link_active() && !ct_link_is_open()) {       /* 连接断了 / 还没连上：让后台先试一次（睡着时它跑不了） */
+            xTaskNotifyGive(s_up_task);
+            vTaskDelay(pdMS_TO_TICKS(200));
+            link_wait_idle(90000);
+        }
+#endif
+        if (!link_wait_idle(20000)) ESP_LOGW("FENCE", "后台上报 20 s 还没闲下来，先睡");
+        if (!fence_run_alarm()) return 2;
+        if (modem_ri_edges() != ri_handled) {          /* 醒着时模组吐过通知：先让后台读一次再睡 */
+            ri_handled = modem_ri_edges();
+#if ENABLE_MQTT
+            s_link_req_service = true;
+            xTaskNotifyGive(s_up_task);
+#endif
+            vTaskDelay(pdMS_TO_TICKS(300));
+            continue;
+        }
+        uint32_t used = 0;
+        bool online = link_active() && ct_link_is_open();
+        int why = fence_alarm_light_sleep(left > 60 ? 60 : left, true, online, &used);
+        left = used >= left ? 0 : left - used;
+        if (why == 1 && used < 2 && !ignored_early) {
+            ignored_early = true;
+            motion_poll_latch();                       /* 读掉锁存，IO17 回低；真在动的话马上又会锁上 */
+            ESP_LOGW("FENCE", "刚睡下就有加速度计中断：当作布防抖动，清掉再睡（再来一次才算动了）");
+            continue;
+        }
+        if (why == 1) { ESP_LOGW("FENCE", "报警在线期间动了：回到警戒"); return 1; }
+        if (why == 2) {
+#if ENABLE_MQTT
+            s_link_req_service = true;
+            xTaskNotifyGive(s_up_task);
+#endif
+            vTaskDelay(pdMS_TO_TICKS(300));
+        }
+    }
+    return 0;
+}
+
+/* 警戒结束之后（GNSS 已关）、还在报警：决定在线 / 关模组 / 睡多久 */
+static void alarm_after_watch(bool moved, bool seg, bool lowbat)
+{
+    if (!fence_run_alarm()) {                          /* 解除了：回到普通流程 */
+        s_alarm_still = 0;
+        upload_flush(CT_WATCH_FLUSH_S);
+        cycle_sleep(moved);
+        return;
+    }
+    if (lowbat) {
+        upload_flush(CT_WATCH_FLUSH_S);
+        fence_run_set_alarm_cap(CT_ALARM_LOWBAT_OFF_S);
+        cycle_sleep(moved);
+        return;
+    }
+    if (seg) {
+        if (moved) { s_alarm_still = 0; return; }       /* 定时看的时候动了：回到循环开头，按「在动」走 */
+    } else {
+        s_alarm_still = 0;
+        int r = alarm_hold(CT_ALARM_HOLD_S);
+        if (r == 1) return;                             /* 动了：回到循环开头，模组还在线 */
+        if (r == 2) { upload_flush(CT_WATCH_FLUSH_S); return; }
+    }
+    ESP_LOGW("FENCE", "报警中、静止：关模组，%d s 后醒来看一次（动了提前醒）", CT_ALARM_STILL_FIX_S);
+    upload_flush(CT_WATCH_FLUSH_S);
+    s_alarm_still = 1;
+    fence_run_set_alarm_cap(CT_ALARM_STILL_FIX_S);
+    cycle_sleep(false);
+}
+
+static void alarm_cycle(void)
+{
+    bool latched = motion_read_and_clear_latch();      /* 上一觉里动过没有 */
+#if ENABLE_MQTT
+    if (!s_link_locked) battery_snapshot_idle();       /* 模组关着才是空载电压 */
+#endif
+    bool lowbat = s_vbat_idle > 0.0f && s_vbat_idle < CT_WATCH_VBAT_MIN;
+    bool seg = lowbat || (s_alarm_still && !latched);
+    ESP_LOGW("FENCE", "===== 报警中（已 %lu s）：%s =====", (unsigned long)fence_run_alarm_age_s(),
+             lowbat ? "电池低，间歇警戒、不在线" :
+             seg ? "静止中，定时醒来看一下（警戒一小段 + 上报）" : "在动 / 刚报警：警戒 + 模组在线");
+    fence_run_set_alarm_rpt_s(lowbat ? CT_ALARM_LOWBAT_RPT_S : CT_ALARM_MOVE_RPT_S);
+    if (!lowbat) link_hold(true);
+    TickType_t g0 = xTaskGetTickCount();
+    gnss_on_for_watch();
+    bool moved = fence_watch_run(g0, NULL, seg ? CT_ALARM_SEG_S : 0);
+    gnss_enter_standby2();
+    s_gnss_running = false;
+    alarm_after_watch(moved, seg, lowbat);
+}
+
 /* ================= 周期任务（MQTT_PROTOCOL.md） =================
  * 每次醒来（ext1 被晃醒 / 冷却到期 / 心跳到期；轮询方式下每 check_s）：
  *   1) 读加速度计锁存位（+ 必要时 5 秒采样）→ track_decide() 决定这一轮报不报、为什么报
@@ -2077,24 +2378,15 @@ void gps_mqtt_cycle_task(void* pv)
         bool powered_modem = false;
         bool woke_gnss     = false;
 
-        /* ---- 0) 报警第一段：警戒模式，直到解除后离开 / 进入第二段（0.6.0） ---- */
+        /* ---- 0) 报警中：报警流程（0.6.2 方案 2，见 alarm_cycle） ---- */
         fence_run_sync();
-        if (fence_run_alarm_phase() == 1) {
-            TickType_t g0 = xTaskGetTickCount();
-            if (!s_gnss_running) {
-                gnss_enable(true);
-                gnss_reset_release();
-                gnss_wake_from_standby2();
-                gnss_reset_state_for_ttff();
-                s_gnss_running = true;
-            }
-            bool mv = fence_watch_run(g0, NULL);
-            gnss_enter_standby2();
-            s_gnss_running = false;
-            modem_power_enable(false);
-            cycle_sleep(mv);
+        if (fence_run_alarm()) {
+            alarm_cycle();
             continue;
         }
+        /* 刚从报警 / 警戒出来、模组还在线：先发完、断开（下面的同步上报要用模组） */
+        if (link_active()) upload_flush(CT_WATCH_FLUSH_S);
+        s_alarm_still = 0;
 
         /* ---- 1) 运动判定 + 上报决策 ----
          * 放在唤醒 GNSS 之前：不上报的轮次 GNSS 一直在 Backup，RESET_N 都不用打。 */
@@ -2177,9 +2469,15 @@ void gps_mqtt_cycle_task(void* pv)
                         app_note_fix_ok();
 #endif
                         rp.vbat = s_vbat_idle;
-                        bool mv = fence_watch_run(t0, td.report != TRACK_RPT_NONE ? &rp : NULL);
+                        link_hold(true);                 /* 0.6.2：警戒期间模组在线待命 */
+                        bool mv = fence_watch_run(t0, td.report != TRACK_RPT_NONE ? &rp : NULL, 0);
                         gnss_enter_standby2();
                         s_gnss_running = false;
+                        if (fence_run_alarm()) {         /* 警戒里出界报警了：交给报警流程，模组保持在线 */
+                            alarm_after_watch(mv, false, false);
+                            continue;
+                        }
+                        upload_flush(CT_WATCH_FLUSH_S);
                         modem_power_enable(false);
                         cycle_sleep(mv);
                         continue;

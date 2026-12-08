@@ -35,6 +35,13 @@ int  chg_det_read(void);
 void     modem_ri_init(void);
 uint32_t modem_ri_edges(void);
 
+/* 模组 DTR（IO40，0.6.2）：默认是 JTAG MTDO，第一次用时切成 GPIO。
+ * 低 = 模组保持醒着；高 + AT+QSCLK=1 = 允许模组睡（在线待命）。模组断电时保持低 */
+void modem_dtr_set(int level);
+/* light sleep 期间要保持电平 / 功能的引脚（模组供电和控制、GNSS 供电、LED、围栏、按键、RI、IO17）。
+ * 默认 GPIO 在 sleep 时被隔离，模组供电脚浮空会掉电（recv_test 实测这一组能让模组在 light sleep 里保持在线） */
+void light_sleep_keep_pins(void);
+
 // 电子围栏引脚安全状态（充电关闭、不触发）
 void fence_pins_safe_init(void);
 // LT3750 DONE# 为低电平表示充电完成

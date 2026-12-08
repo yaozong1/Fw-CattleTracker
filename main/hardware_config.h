@@ -541,6 +541,14 @@
 #define RECV_TEST 0
 #endif
 
+/* ======================================================================
+ * BUZZER_TEST=1：【蜂鸣器测试固件】（buzzer_test.h）。不联网、不定位、不睡，只驱动报警输出：
+ * 单击 IO0 在「报警节奏」「蜂鸣器常开」「全关」之间切换。测完改回 0。POWER_TEST / RECV_TEST 优先。
+ * ====================================================================== */
+#ifndef BUZZER_TEST
+#define BUZZER_TEST 0
+#endif
+
 /* D25 (SS14) 焊了没有。
  * D25 是 5V->12V 升压(U18 MT3608)的整流二极管，而 12V 就是 LT3750 的 VCC。
  * D25 不在 => 12V 轨恒为 0 => LT3750 完全无法工作 => 整个高压部分是死的。
@@ -839,7 +847,7 @@
  * 业务代码通过 ct_cfg() 取值，不直接用这些宏。
  * ========================================================================== */
 #ifndef CT_FW_VERSION
-#define CT_FW_VERSION "0.6.1-p1"
+#define CT_FW_VERSION "0.6.2-p1"
 #endif
 
 /* ---- 深睡唤醒方式 ----
@@ -940,12 +948,15 @@
 #define CT_FENCE_W_DEF 50             // 线内警戒区（米）；0 = 用 U 代替
 #endif
 #define CT_FENCE_W_MAX 500
-/* ---- 报警期间的定位节奏（按报警持续时间分三段，0.6.0）----
- *   0 ~ CT_ALARM_CONT_MIN 分钟：警戒模式（GNSS 一直开，每秒判一次，见下面 CT_WATCH_*）
- *   之后 ~ CT_ALARM_DUTY_MIN 分钟：每 CT_ALARM_DUTY_PERIOD_S 秒醒一次，进一小段警戒（最多 CT_ALARM_SEG_S 秒）
- *   再之后：走动照常；另外每 CT_ALARM_LATE_FIX_S 秒强制定位一次，同样进一小段警戒
- * 一小段警戒里回来就解除（之后按不在报警的规则继续警戒）；到时间还在报警就再睡。
- * 上报：进入报警 / 解除立刻报；其余每 CT_ALARM_RPT_S 秒报一次位置（reason "alarm"）。 */
+/* ---- 报警期间（0.6.2 方案 2，FENCE_LOGIC.md §6）----
+ *   在动：警戒模式（GNSS 开、每秒判），模组在线，每 CT_ALARM_MOVE_RPT_S 秒报一次位置（reason "alarm"）
+ *   静止 CT_WATCH_STILL_S 秒：关 GNSS，MCU light sleep（灯照闪），模组再在线 CT_ALARM_HOLD_S 秒，
+ *     下行靠 RI 叫醒处理；一动就回到「在动」
+ *   在线满 CT_ALARM_HOLD_S 还没动：关模组，每 CT_ALARM_STILL_FIX_S 秒醒来一次：GNSS + 模组，警戒 CT_ALARM_SEG_S 秒 + 上报，
+ *     没动就再睡（不再在线 10 min），动了回到「在动」
+ *   电池 < CT_WATCH_VBAT_MIN：不保持在线，警戒 CT_ALARM_SEG_S 秒 / 睡 CT_ALARM_LOWBAT_OFF_S 秒交替，
+ *     定期位置改成每 CT_ALARM_LOWBAT_RPT_S 秒（状态变化照样立刻报）
+ * 进入报警 / 解除立刻报。 */
 /* ---- 警戒模式（0.6.0，FENCE_LOGIC.md）----
  * 定位落在 W 以内、界外、或报警第一段：GNSS 不关，ESP32 不睡，每秒用最近 CT_WATCH_CONFIRM_S 秒
  * 合格点的中位位置判一次；出界 / 回来都要连续 CT_WATCH_CONFIRM_S 秒越过余量 m（随 GNSS 开机时长收敛）。
@@ -980,23 +991,30 @@
 #define CT_SUSPECT_STILL_MAX 3
 #endif
 
-#ifndef CT_ALARM_CONT_MIN
-#define CT_ALARM_CONT_MIN 20
+#ifndef CT_ALARM_MOVE_RPT_S
+#define CT_ALARM_MOVE_RPT_S 30        // 报警在动：每几秒报一次位置
 #endif
-#ifndef CT_ALARM_DUTY_MIN
-#define CT_ALARM_DUTY_MIN 120
+#ifndef CT_ALARM_HOLD_S
+#define CT_ALARM_HOLD_S 600           // 报警静止后模组再在线多久
 #endif
-#ifndef CT_ALARM_DUTY_PERIOD_S
-#define CT_ALARM_DUTY_PERIOD_S 120
+#ifndef CT_ALARM_STILL_FIX_S
+#define CT_ALARM_STILL_FIX_S 600      // 报警静止、模组关了以后每几秒醒来看一次
+#endif
+#ifndef CT_ALARM_LOWBAT_OFF_S
+#define CT_ALARM_LOWBAT_OFF_S 60      // 报警 + 电池低：每段警戒之后睡几秒
+#endif
+#ifndef CT_ALARM_LOWBAT_RPT_S
+#define CT_ALARM_LOWBAT_RPT_S 300     // 报警 + 电池低：定期位置间隔
+#endif
+/* ---- 在线待命（0.6.2）---- */
+#ifndef CT_UPLOAD_QUEUE
+#define CT_UPLOAD_QUEUE 16            // 上报队列；满了先丢最旧的运动 / 心跳 / 定期位置，围栏状态变化不丢
+#endif
+#ifndef CT_LINK_RETRY_S
+#define CT_LINK_RETRY_S 30            // 在线待命时连不上，隔几秒再试
 #endif
 #ifndef CT_ALARM_SEG_S
 #define CT_ALARM_SEG_S 60             // 报警第二、三段每次醒来警戒多久（秒）
-#endif
-#ifndef CT_ALARM_LATE_FIX_S
-#define CT_ALARM_LATE_FIX_S 600
-#endif
-#ifndef CT_ALARM_RPT_S
-#define CT_ALARM_RPT_S 300
 #endif
 
 #ifndef CT_ALARM_CONN_PERIOD_MS

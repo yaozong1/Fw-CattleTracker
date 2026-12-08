@@ -123,7 +123,7 @@ fence / all/fence：订阅、读出，然后退订
 | `ts_src` | string | `gnss`（本轮来自 RMC 的日期 + 时间）· `net`（本轮来自模组网络时间）· `rtc`（设备时钟：之前用 `gnss`/`net` 校准过，深睡期间一直在走）· `none`（上电以来从没校准过） |
 | `boot` | int | 上电计数（存 NVS）。每次冷启动 / 复位加 1，深睡唤醒不加 |
 | `seq` | int | 本次上电内的消息序号，从 1 开始。去重键 =（`id`, `boot`, `seq`） |
-| `reason` | string | `motion`（有动作）· `heartbeat`（心跳）· `boot`（上电后第一次上报）· `manual`（IO0 双击）· `fence`（进入报警 / 解除，§5.4；0.6.0 以前开始回来也报）· `alarm`（固件 ≥ 0.5.6：报警期间每 5 分钟的定期位置） |
+| `reason` | string | `motion`（有动作）· `heartbeat`（心跳）· `boot`（上电后第一次上报）· `manual`（IO0 双击）· `fence`（进入报警 / 解除，§5.4；0.6.0 以前开始回来也报）· `alarm`（固件 ≥ 0.5.6：报警期间的定期位置；≥ 0.6.2：在动每 30 秒、静止每 10 分钟、电池低每 5 分钟） |
 | `gps` | object \| `null` | 本轮没拿到定位时为 `null` |
 | `gps.lat` / `gps.lng` | number | 度 |
 | `gps.alt` | number | 海拔（米，来自 GGA）；拿不到时省略 |
@@ -342,7 +342,7 @@ W（`w_m`）只用在线内：区分 `near` / `safe`，并触发**警戒模式**
 | 什么时候报 | `reason` |
 |---|---|
 | 进入报警 / 解除 | `fence` |
-| 报警中每 5 分钟 | `alarm` |
+| 报警中定期（≥ 0.6.2：在动 30 秒 / 静止 10 分钟 / 电池低 5 分钟） | `alarm` |
 | 警戒模式里在走动、`motion_min_s` 到了 | `motion` |
 | 心跳到了 | `heartbeat` |
 

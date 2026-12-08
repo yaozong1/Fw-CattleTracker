@@ -68,6 +68,8 @@ void mqtt_poll_urc(void);
 bool mqtt_recv_is_buffered(void);
 int  mqtt_drain_downlinks(mqtt_recv_cb_t cb);
 bool mqtt_unsubscribe(const char *const topics[], int n_topics);
+bool mqtt_conn_alive(void);              /* 0.6.2：AT+QMTCONN? 看连接还在不在 */
+uint32_t mqtt_ri_at_last_drain(void);    /* 0.6.2：最后一次查缓存之前的 RI 计数 */
 
 // 在唤醒模组之前采一次空载电池电压，供本轮上报使用
 void battery_snapshot_idle(void);
