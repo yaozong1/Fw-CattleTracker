@@ -557,7 +557,7 @@
  * POWER_TEST / RECV_TEST / BUZZER_TEST 优先，优先于 FENCE_BENCH。
  * ====================================================================== */
 #ifndef STIM_TEST
-#define STIM_TEST 1
+#define STIM_TEST 0
 #endif
 #ifndef STIM_TEST_ALARM_S
 #define STIM_TEST_ALARM_S 10              // 放电前报警（蜂鸣器）多久
