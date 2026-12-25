@@ -47,7 +47,6 @@ static void modem_bus_unlock(void)
 // 全局状态变量
 #if ENABLE_MQTT
 static mqtt_state_t mqtt_state = MQTT_STATE_IDLE;
-static bool apn_configured = false;
 static uint16_t mqtt_msg_id = 1;
 static bool mqtt_session_open = false;
 #endif
@@ -455,6 +454,134 @@ static void net_diag_dump(void)
 #else
 static void net_diag_dump(void) { }
 #endif
+/* ---- APN 按 SIM 卡自动选（表在 mqtt_config.h 的 APN_TABLE）---- */
+#ifndef APN_TABLE
+#define APN_TABLE
+#endif
+#ifndef APN_FALLBACK_FAILS
+#define APN_FALLBACK_FAILS 6
+#endif
+typedef struct { const char *iccid_prefix; const char *apn; } apn_entry_t;
+static const apn_entry_t s_apn_table[] = { APN_TABLE };
+#define APN_TABLE_N ((int)(sizeof(s_apn_table) / sizeof(s_apn_table[0])))
+
+static RTC_DATA_ATTR uint8_t s_apn_fails;     /* 连续联网失败次数（深睡保留） */
+static RTC_DATA_ATTR bool    s_apn_use_alt;   /* true = 兜底中：用空 APN */
+
+static void apn_note_fail(const char *why)
+{
+    if (s_apn_fails < 255) s_apn_fails++;
+    ESP_LOGW(TAG, "  联网失败（%s），连续 %d/%d 次", why, s_apn_fails, APN_FALLBACK_FAILS);
+    if (s_apn_fails >= APN_FALLBACK_FAILS) {
+        s_apn_fails = 0;
+        s_apn_use_alt = !s_apn_use_alt;
+        ESP_LOGW(TAG, "  APN 兜底：下次联网改用%s",
+                 s_apn_use_alt ? "空 APN（网络按签约分配）" : "表里的 APN");
+    }
+}
+
+static void apn_note_ok(void) { s_apn_fails = 0; }
+
+/* 读 ICCID，读不到给空串 */
+static void apn_read_iccid(char *out, size_t out_sz)
+{
+    char resp[96];
+    out[0] = '\0';
+    send_at_command("AT+QCCID");
+    int n = uart_read_response(resp, sizeof(resp), 1000);
+    if (n <= 0) return;
+    const char *p = strstr(resp, "+QCCID: ");
+    if (!p) return;
+    p += 8;
+    size_t i = 0;
+    while (i < out_sz - 1 && ((p[i] >= '0' && p[i] <= '9') || p[i] == 'F' || p[i] == 'f')) {
+        out[i] = p[i];
+        i++;
+    }
+    out[i] = '\0';
+}
+
+/* 读模组里 context 1 的 APN。没定义 context 1 当作空串；没响应返回 false。 */
+static bool apn_read_cid1(char *out, size_t out_sz)
+{
+    char resp[256];
+    out[0] = '\0';
+    send_at_command("AT+CGDCONT?");
+    int n = uart_read_response(resp, sizeof(resp), 2000);
+    if (n <= 0 || !strstr(resp, "OK")) return false;
+    const char *p = strstr(resp, "+CGDCONT: 1,");
+    if (!p) return true;
+    /* +CGDCONT: 1,"IP","<apn>",...  → APN 在第 3 个和第 4 个引号之间 */
+    for (int q = 0; q < 3 && p; ++q) {
+        p = strchr(p, '"');
+        if (p) p++;
+    }
+    if (!p) return true;
+    const char *e = strchr(p, '"');
+    if (!e) return false;
+    size_t len = (size_t)(e - p);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return true;
+}
+
+/* 按卡选 APN：返回要用的 APN；NULL = 表里没有，不动模组 */
+static const char *apn_pick(const char *iccid)
+{
+    if (s_apn_use_alt) return "";
+    for (int i = 0; i < APN_TABLE_N; ++i) {
+        const char *pre = s_apn_table[i].iccid_prefix;
+        if (iccid[0] && strncmp(iccid, pre, strlen(pre)) == 0) return s_apn_table[i].apn;
+    }
+    return NULL;
+}
+
+/* 核对并（必要时）改写模组里的 APN。要求 CFUN=1、SIM 已就绪。
+ * 返回 false = CFUN 切换失败（本次联网判失败）；写 APN 失败不算，照常继续。 */
+static bool apn_ensure(void)
+{
+    char iccid[24];
+    apn_read_iccid(iccid, sizeof(iccid));
+    const char *want = apn_pick(iccid);
+    ESP_LOGI(TAG, "  APN：卡 %s → %s%s", iccid[0] ? iccid : "(读不到 ICCID)",
+             want ? (want[0] ? want : "空（网络分配）") : "表里没有，不动模组",
+             s_apn_use_alt ? "（兜底中）" : "");
+    if (!want) return true;
+
+    char cur[64];
+    if (!apn_read_cid1(cur, sizeof(cur))) {
+        ESP_LOGW(TAG, "  读不到模组里的 APN，这次不改");
+        return true;
+    }
+    if (strcmp(cur, want) == 0) {
+        ESP_LOGI(TAG, "  模组里已是 \"%s\"，不用改", cur);
+        return true;
+    }
+
+    ESP_LOGW(TAG, "  模组里是 \"%s\"，改成 \"%s\"（CFUN=0 → CGDCONT → CFUN=1）", cur, want);
+    send_at_command("AT+CFUN=0");
+    if (!wait_for_ok(15000)) {
+        ESP_LOGW(TAG, "  CFUN=0 失败");
+        return false;
+    }
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "AT+CGDCONT=1,\"IP\",\"%s\"", want);
+    send_at_command(cmd);
+    bool set_ok = wait_for_ok(5000);
+    if (!set_ok) ESP_LOGW(TAG, "  写 APN 失败，模组里仍是旧的，照常继续");
+    send_at_command("AT+CFUN=1");
+    if (!wait_for_ok(15000)) {
+        ESP_LOGW(TAG, "  CFUN=1 失败");
+        return false;
+    }
+    if (!poll_until("AT+CPIN?", "READY", NULL, MODEM_SIM_TIMEOUT_MS, 150, "SIM 卡（改 APN 后）")) {
+        ESP_LOGW(TAG, "  改 APN 后 SIM 没就绪");
+    }
+    if (set_ok) ESP_LOGI(TAG, "  APN 已改成 \"%s\"（存在模组里，下次不用再改）", want);
+    return true;
+}
+
 bool mqtt_init_network(void)
 {
     ESP_LOGI(TAG, "Initializing 4G network...");
@@ -502,18 +629,12 @@ bool mqtt_init_network(void)
     }
     step("等 SIM 就绪");
 
-    // 5. APN（只在第一次设）
-    if (strlen(APN_NAME) > 0 && !apn_configured) {
-        char apn_cmd[128];
-        snprintf(apn_cmd, sizeof(apn_cmd), "AT+CGDCONT=1,\"IP\",\"%s\"", APN_NAME);
-        send_at_command(apn_cmd);
-        if (!wait_for_ok(5000)) {
-            ESP_LOGW(TAG, "Failed to set APN");
-            return false;
-        }
-        apn_configured = true;
-        ESP_LOGI(TAG, "  APN 已配置");
+    /* 5. APN：按 SIM 卡自动选，模组里不一样才改（mqtt_config.h 的 APN_TABLE） */
+    if (!apn_ensure()) {
+        apn_note_fail("改 APN");
+        return false;
     }
+    step("APN 核对");
 
     /* 6. 等注册上网。
      * 原代码没有这一步，没注上网就直接发 CGACT，会一路卡到 CGACT 的 30 秒
@@ -521,7 +642,8 @@ bool mqtt_init_network(void)
      * +CEREG: n,1 = 已注册本网，n,5 = 漫游注册。 */
     if (!poll_until("AT+CEREG?", ",1", ",5",
                     MODEM_REG_TIMEOUT_MS, 400, "网络注册")) {
-        ESP_LOGW(TAG, "未能在超时内注册到网络（信号 / SIM / 天线？）");
+        ESP_LOGW(TAG, "未能在超时内注册到网络（信号 / SIM / 天线 / APN？）");
+        apn_note_fail("注网超时");
         return false;
     }
     step("等注网");
@@ -538,6 +660,7 @@ bool mqtt_init_network(void)
         send_at_command("AT+CGACT=1,1");
         if (!wait_for_ok(30000)) {
             ESP_LOGW(TAG, "Failed to activate PDP context");
+            apn_note_fail("激活 PDP");
             return false;
         }
     }
@@ -671,6 +794,7 @@ bool mqtt_connect_broker(void)
         step("连 broker");
         mqtt_session_open = true;
         s_drain_full = 0;
+        apn_note_ok();
         return true;
 
 connect_fail_delay:
@@ -683,6 +807,7 @@ connect_fail_delay:
     }
 
     ESP_LOGW(TAG, "All connection attempts failed");
+    apn_note_fail("连 broker");
     return false;
 }
 

@@ -1449,7 +1449,8 @@ void gnss_diag_usb_window(uint32_t window_ms)
     s_usb_dead = false;
     uwf("\r\n===== GNSS 诊断导出（USB）=====\r\n");
     print_info(false);
-    uwf("%lu 秒内输入：info / dump（打印 CSV）/ erase（清空记录）/ gnss（GNSS 透传）/ go（继续启动）\r\nCT-DIAG> ",
+    uwf("设备编号：%s\r\n", devid_is_provisioned() ? devid_get() : "未写入");
+    uwf("%lu 秒内输入：info / dump（打印 CSV）/ erase（清空记录）/ gnss（GNSS 透传）/ id CT-001（写编号）/ go（继续启动）\r\nCT-DIAG> ",
         (unsigned long)(window_ms / 1000));
 
     char line[32];
@@ -1480,7 +1481,12 @@ void gnss_diag_usb_window(uint32_t window_ms)
                 done = true;
                 break;
             } else {
-                uw("命令：info / dump / erase / gnss / go\r\n");
+                char msg[96];
+                if (devid_handle_cmd(line, msg, sizeof(msg))) {
+                    uw(msg);                 /* id / id CT-001 / id clear：和 UART0 编号窗口同一套 */
+                } else {
+                    uw("命令：info / dump / erase / gnss / id | id CT-001 | id clear / go\r\n");
+                }
             }
             t0 = xTaskGetTickCount();     /* 有人在操作，窗口重新计时 */
             uw("CT-DIAG> ");

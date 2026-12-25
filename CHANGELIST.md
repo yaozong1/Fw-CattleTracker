@@ -4,6 +4,35 @@
 
 ---
 
+## USB 口也能写设备编号（2026-12-25，已做逻辑单测，未用 ESP-IDF 编译 / 未上板）
+
+以前编号窗口（`id CT-001`）只听 UART0，只接 USB 口时写不了编号。现在上电时 USB 口的 `CT-DIAG>` 窗口也认 `id` 命令。
+
+| 文件 | 改动 |
+|---|---|
+| `device_id.c/.h` | 抽出 `devid_handle_cmd()`（`id` / `id CT-001` / `id clear`），UART0 编号窗口和 USB 诊断窗口共用；UART0 窗口行为不变。两个文件换行符恢复成 LF |
+| `gnss_diag.c` | `CT-DIAG>` 窗口：开头显示当前编号，提示里加 `id CT-001（写编号）`，命令处理里加 `id` 系列 |
+
+---
+
+## APN 按 SIM 卡自动选（2026-12-22，已做逻辑单测，未用 ESP-IDF 编译 / 未上板）
+
+起因：换 1NCE 卡测试。APN 存在 EG800K 自己的 NVM 里，以前 `APN_NAME` 为空时固件不动它，
+每颗模组里存的 APN 取决于它的"历史"（CT-001 里是 `iot2.safaricom.com`，来源不明）。
+
+| 文件 | 改动 |
+|---|---|
+| `mqtt_config.h` | 去掉 `APN_NAME / APN_USERNAME / APN_PASSWORD`，换成 `APN_TABLE`（ICCID 前缀 → APN，现在只有 1NCE：`89882280` → `iot.1nce.net`）和 `APN_FALLBACK_FAILS`（6）。文件换行符恢复成 LF（之前被编辑器存成了 CRLF） |
+| `mqtt_module.c` | 新 `apn_ensure()`，在 `mqtt_init_network()` 等 SIM 就绪之后、等注网之前：读 ICCID → 查表 → 读模组里的 APN（`CGDCONT?`）→ 不一样才 `CFUN=0 → CGDCONT=1,"IP","<apn>" → CFUN=1`。表里没有的卡不动模组。计时多一步「APN 核对」（平时约 0.1 s，换卡后第一次约多 3~5 s） |
+| `mqtt_module.c` | 兜底：注网超时 / 激活 PDP 失败 / 改 APN 时 CFUN 失败 / 连 broker 3 次都失败，各算一次联网失败；连上 broker 清零。连续 6 次失败就在「表里的 APN」和「空 APN（网络按签约分配）」之间切换。计数放 `RTC_DATA_ATTR`，深睡保留，复位后从表里的 APN 开始 |
+
+加新卡：在 `APN_TABLE` 加一行 `{ "ICCID 前缀", "APN" },`。
+
+**待上板确认**：1NCE 卡开机日志出现 `APN：卡 89882280… → iot.1nce.net` 和 `模组里已是 "iot.1nce.net"，不用改`；
+把模组 APN 手动改成别的（`AT+CGDCONT=1,"IP","test"`）后重启，应看到自动改回。
+
+---
+
 ## 电击测试固件 STIM_TEST（2026-12-08，两种形态都已编译通过，未上板）
 
 生产固件行为不变（`STIM_TEST=0` 时新代码不编译，status / telemetry 一个字段都不多）。操作和判据见 `STIM_TEST.md`。

@@ -40,11 +40,20 @@
 #define MQTT_RECONNECT_TIMEOUT_MS    5000               // 重连超时时间
 #define MQTT_MAX_RECONNECT_ATTEMPTS  5                  // 最大重连次数
 
-// 网络APN配置（适用于4G模组）
-// 注意：如果APN_NAME为空字符串，将跳过APN设置
-// 常见APN: "cmnet", "3gnet", "ctnet", "uninet", "wonet"
-#define APN_NAME            ""                          // 网络接入点名称
-#define APN_USERNAME        ""                          // APN用户名（通常为空）
-#define APN_PASSWORD        ""                          // APN密码（通常为空）
+/* ---------------- 网络 APN：按 SIM 卡自动选（2026-12-22） ----------------
+ * APN 存在 4G 模组（EG800K）自己的 NVM 里（AT+CGDCONT 写入），断电、重烧 ESP32 都不丢。
+ * 每次联网、注网之前（mqtt_module.c 的 apn_ensure()）：
+ *   1. 读 SIM 卡 ICCID（AT+QCCID），按下表前缀查 APN（按顺序，第一条匹配的生效）
+ *   2. 读模组里存的 APN（AT+CGDCONT?），一样就不动；
+ *      不一样就 CFUN=0 → CGDCONT → CFUN=1 改过来（只在换卡后第一次发生，约多 3~5 s）
+ *   表里没有的卡：不动模组里的 APN（和以前 APN 为空时一样）。
+ * 兜底：连续 APN_FALLBACK_FAILS 次联网失败（注网 / 激活 PDP / 连 broker），
+ *   就切成空 APN（让网络按卡的签约分配）再试；空 APN 也连续失败，再切回表里的。
+ *   计数放在 RTC 内存，深睡保留，掉电 / 复位后从表里的 APN 重新开始。
+ * 加新卡：加一行 { "ICCID 前缀", "APN" }。前缀越长越精确。 */
+#define APN_TABLE \
+    { "89882280", "iot.1nce.net" },   /* 1NCE（前缀取自实卡 89882280666…，2026-12-22） */
+
+#define APN_FALLBACK_FAILS  6
 
 #endif // MQTT_CONFIG_H

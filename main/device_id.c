@@ -120,6 +120,31 @@ static bool save_id(const char *id)   /* id = "" 表示清除 */
 
 static void con_print(const char *s) { uart_write_bytes(CON_UART, s, strlen(s)); }
 
+/* 处理 id 命令（UART0 编号窗口和 USB 的 CT-DIAG 窗口共用）。
+ * 是 id 命令就把回复写进 reply 并返回 true；不是返回 false。 */
+bool devid_handle_cmd(const char *line, char *reply, size_t reply_sz)
+{
+    if (strcmp(line, "id") == 0) {
+        snprintf(reply, reply_sz, "当前编号：%s\r\n", s_id[0] ? s_id : "(未写入，使用 IMEI-xxx)");
+        return true;
+    }
+    if (strncmp(line, "id ", 3) != 0) return false;
+
+    const char *arg = line + 3;
+    while (*arg == ' ') arg++;
+    if (strcmp(arg, "clear") == 0) {
+        snprintf(reply, reply_sz, "%s", save_id("") ? "已清除编号，之后使用 IMEI-xxx\r\n" : "清除失败（NVS）\r\n");
+    } else if (!id_is_valid(arg)) {
+        snprintf(reply, reply_sz, "拒绝：编号只能是 1~%d 个字母/数字/-/_，例如 CT-001\r\n", ID_MAX_LEN);
+    } else if (save_id(arg)) {
+        snprintf(reply, reply_sz, "已写入编号：%s%s\r\n", s_id,
+                 looks_like_ct(s_id) ? "" : "（注意：不是 CT-数字 的格式）");
+    } else {
+        snprintf(reply, reply_sz, "写入失败（NVS）\r\n");
+    }
+    return true;
+}
+
 static bool handle_line(char *line)
 {
     /* 去首尾空白 */
@@ -128,35 +153,13 @@ static bool handle_line(char *line)
     while (n && (line[n-1] == ' ' || line[n-1] == '\t')) line[--n] = '\0';
     if (n == 0) return false;
 
-    char buf[96];
     if (strcmp(line, "go") == 0) {
         con_print("继续启动\r\n");
         return true;
     }
-    if (strcmp(line, "id") == 0) {
-        snprintf(buf, sizeof(buf), "当前编号：%s\r\n", s_id[0] ? s_id : "(未写入，使用 IMEI-xxx)");
+    char buf[96];
+    if (devid_handle_cmd(line, buf, sizeof(buf))) {
         con_print(buf);
-        return false;
-    }
-    if (strncmp(line, "id ", 3) == 0) {
-        const char *arg = line + 3;
-        while (*arg == ' ') arg++;
-        if (strcmp(arg, "clear") == 0) {
-            con_print(save_id("") ? "已清除编号，之后使用 IMEI-xxx\r\n" : "清除失败（NVS）\r\n");
-            return false;
-        }
-        if (!id_is_valid(arg)) {
-            snprintf(buf, sizeof(buf), "拒绝：编号只能是 1~%d 个字母/数字/-/_，例如 CT-001\r\n", ID_MAX_LEN);
-            con_print(buf);
-            return false;
-        }
-        if (save_id(arg)) {
-            snprintf(buf, sizeof(buf), "已写入编号：%s%s\r\n", s_id,
-                     looks_like_ct(s_id) ? "" : "（注意：不是 CT-数字 的格式）");
-            con_print(buf);
-        } else {
-            con_print("写入失败（NVS）\r\n");
-        }
         return false;
     }
     con_print("命令：id | id CT-001 | id clear | go\r\n");

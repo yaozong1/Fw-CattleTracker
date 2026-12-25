@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 /* ================= 设备身份（MQTT_PROTOCOL.md §2） =================
  * id    : CT-001 这类编号，存在 NVS（namespace "ct"，key "id"），升级固件不丢。
@@ -22,6 +23,10 @@ void devid_init(bool cold_boot);
  *   go             立即结束窗口
  * 深睡唤醒时不要调用 —— 每轮都等 10 秒会把续航吃光。 */
 void devid_console_window(uint32_t window_ms);
+
+/* 处理一行 id 命令（id / id CT-001 / id clear），供 USB 的 CT-DIAG 窗口也能写编号。
+ * 是 id 命令：回复写进 reply，返回 true；不是：返回 false。 */
+bool devid_handle_cmd(const char *line, char *reply, size_t reply_sz);
 
 /* 当前用于 topic 和 Client ID 的编号：已写入的 CT-xxx，否则 IMEI-<imei> */
 const char *devid_get(void);
