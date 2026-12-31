@@ -22,6 +22,8 @@ idf_component_register(
               "recv_test.c"
               "buzzer_test.c"
               "stim_test.c"
+              "fence_hv.c"
+              "stim_run.c"
        INCLUDE_DIRS ""
 )
 

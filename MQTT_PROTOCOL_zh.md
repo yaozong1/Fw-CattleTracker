@@ -123,7 +123,7 @@ fence / all/fence：订阅、读出，然后退订
 | `ts_src` | string | `gnss`（本轮来自 RMC 的日期 + 时间）· `net`（本轮来自模组网络时间）· `rtc`（设备时钟：之前用 `gnss`/`net` 校准过，深睡期间一直在走）· `none`（上电以来从没校准过） |
 | `boot` | int | 上电计数（存 NVS）。每次冷启动 / 复位加 1，深睡唤醒不加 |
 | `seq` | int | 本次上电内的消息序号，从 1 开始。去重键 =（`id`, `boot`, `seq`） |
-| `reason` | string | `motion`（有动作）· `heartbeat`（心跳）· `boot`（上电后第一次上报）· `manual`（IO0 双击）· `fence`（进入报警 / 解除，§5.4；0.6.0 以前开始回来也报）· `alarm`（固件 ≥ 0.5.6：报警期间的定期位置；≥ 0.6.2：在动每 30 秒、静止每 10 分钟、电池低每 5 分钟）· `low_bat`（固件 ≥ 0.7.0：电池低于 3.40 V，发一次（不定位），之后不再联网，回升到 3.50 V 以上恢复；低于 3.20 V 只睡。V1.1 硬件在约 3.07 V 直接断电、充到约 3.60 V 才重新上电 —— 期间长时间离线、恢复后报 `boot` 都是正常现象） |
+| `reason` | string | `motion`（有动作）· `heartbeat`（心跳）· `boot`（上电后第一次上报）· `manual`（IO0 双击）· `fence`（进入报警 / 解除，§5.4；0.6.0 以前开始回来也报）· `alarm`（固件 ≥ 0.5.6：报警期间的定期位置；≥ 0.6.2：在动每 30 秒、静止每 10 分钟、电池低每 5 分钟）· `stim`（固件 ≥ 0.8.0：放了一次电 —— 干跑固件里是「本来会放」；明细在 `stim_ev`）· `stim_sup`（固件 ≥ 0.8.0：放电前的检查没过，没放；原因在 `stim_ev.why`；同一次出界里同一原因只报一次）· `escape`（固件 ≥ 0.8.0：这次出界已经放满 `max_ev` 次，停止电击、报警继续 —— 需要人去处理）· `low_bat`（固件 ≥ 0.7.0：电池低于 3.40 V，发一次（不定位），之后不再联网，回升到 3.50 V 以上恢复；低于 3.20 V 只睡。V1.1 硬件在约 3.07 V 直接断电、充到约 3.60 V 才重新上电 —— 期间长时间离线、恢复后报 `boot` 都是正常现象） |
 | `gps` | object \| `null` | 本轮没拿到定位时为 `null` |
 | `gps.lat` / `gps.lng` | number | 度 |
 | `gps.alt` | number | 海拔（米，来自 GGA）；拿不到时省略 |
@@ -144,11 +144,13 @@ fence / all/fence：订阅、读出，然后退订
 | `act.still_min` | int | 距上一次判定为 `motion` 过了多少分钟 |
 | `net.rssi` | int | 信号强度 dBm，来自 `AT+CSQ`；未知时省略 |
 | `stim` | bool | 设备上当前生效的刺激许可（§5.2） |
+| `stim_ev` | object，可选 | 固件 ≥ 0.8.0，只在 `reason` = `stim` / `stim_sup` / `escape` 时带：`{ "n": 3, "day_n": 7, "pulses": 5, "shots": 5, "chg_us": [5360, …], "d_m": -8.4, "dd_m": -2.1, "dry": true, "why": "" }`。`n` = 这次出界已放几次，`day_n` = 最近 24 h 几次，`pulses` = 计划几发，`shots` = 实际打了几发（干跑为 0），`chg_us` = 每发充电时间（µs，−1 = 超时），`d_m` = 到边界距离（负 = 界外），`dd_m` = `d_m` 最近 5 s 的变化（负 = 还在往外走），`dry` = 干跑固件（没放电），`why` = 原因代码（`stim_sup`：`perm` · `lowbat` · `vbat` · `fix` · `inside` · `not_out` · `day`；放电失败的 `stim`：`hv_not_ready` · `chg_timeout` · `chg_early` · `done_low_before`；其它为空）。规则见 `FENCE_LOGIC.md` §11 |
 | `fence` | object，可选 | 固件 ≥ 0.5.0，有生效的围栏时才有：`{ "st": "alarm", "d_m": -42.3, "src": "all", "ver": 3, "alarm_s": 340 }` |
 | `fence.st` | string | 判定状态：`safe`（界内 > W；0.6.0 以前是 > U）· `near`（界内 ≤ W）· `suspect`（界外 ≤ U，或界外 > U 但还没连续确认）· `alarm`（已确认出界）· `returning`（固件 ≥ 0.5.6：报警中，已有点回到线内，等确认）· `none`（换了围栏后还没判断过） |
 | `fence.watch` | bool，可选 | 固件 ≥ 0.6.0：`true` = 这条是警戒模式里发的（GNSS 一直开、每秒判一次） |
 | `fence.alarm_s` | int，可选 | 固件 ≥ 0.5.6：报警已经持续了多少秒（只在 `alarm` / `returning` 时有） |
 | `fence.d_m` | number | 本轮这个点到边界的距离（米），**界内为正**。本轮没有合格定位就没有这个字段 |
+| `fence.stim_n` / `fence.escape` | int / bool，可选 | 固件 ≥ 0.8.0，报警期间：这次出界已电击几次（> 0 才带）；放满 `max_ev` 次、停止电击后为 `true` |
 | `fence.src` / `fence.ver` | string / int | 生效的围栏来自 `id`（单只）还是 `all`（全群），以及它的版本 |
 
 ### 4.2 `status`（retained）
@@ -172,14 +174,14 @@ fence / all/fence：订阅、读出，然后退订
 | `applied.*_ver` | 各类下行当前生效的版本号；`0` = 从没收到过（使用固件默认值） |
 | `cfg` | **实际生效**的配置（已补全默认值、通过校验） |
 | `err` | `null`，或最近一次被拒收的下行，例如 `{ "topic": "config", "ver": 4, "reason": "heartbeat_min must be an integer 5-1440" }`。`topic` 取值为 `config` · `stim` · `all/stim` · `diag` · `fence` · `all/fence` · `fence_ver` · `all/fence_ver`。同一 topic 之后有消息被成功应用时清除 |
+| `stim` | 固件 ≥ 0.8.0：`{ "en": true, "all_en": false, "warn_s": 10, "pulses": 5, "max_ev": 10, "gap_s": 10, "day_max": 100, "day_n": 3, "dry": true }` —— 本机开关（`en`）、全群总闸（`all_en`，没收到过为 `true`）、当前生效的电击参数（§5.2）、最近 24 h 放了几次（`day_n`）、是不是干跑固件 |
 | `diag` | 只有编译了 GNSS 诊断（§5.5）、并且做过诊断的固件才有：进行中为 `running`，之后是最近一次诊断的汇总（存在 Flash 里）。否则没有这个字段 |
 
 因为是 retained，即使设备在睡觉，`status` 也始终保存着它最近一次的身份、固件版本和已生效的版本号。
 
 ### 4.3 `event` —— 预留
 
-围栏逻辑做好后计划使用的类型：`warning`（警告）、`stimulus`（刺激）、`stim_suppressed`（刺激被抑制）、`escape`（逃逸）、`fence_fault`（围栏故障）、`low_battery`（低电量）。
-具体格式和围栏设计一起定义。
+不使用。围栏和电击事件改用 telemetry 的 `reason`：`fence` / `alarm`（§5.4）、`stim` / `stim_sup` / `escape`（固件 ≥ 0.8.0，`telemetry.stim_ev`）、`low_bat`。
 
 ---
 
@@ -223,14 +225,25 @@ fence / all/fence：订阅、读出，然后退订
 ### 5.2 `stim` 和 `all/stim`
 
 ```json
-{ "ver": 2, "enabled": false }
+{ "ver": 4, "enabled": true, "warn_s": 10, "pulses": 5, "max_ev": 10, "gap_s": 10, "day_max": 100 }
 ```
+
+| 字段 | 默认 | 范围 | 含义（固件 ≥ 0.8.0，只在 `ct/v1/{id}/stim` 里） |
+|---|---|---|---|
+| `warn_s` | 10 | 3–60 | 确认出界后先报警（警告）多少秒，再做第一次电击检查 |
+| `pulses` | 5 | 1–10 | 每次电击几发（间隔 ≥ 100 ms） |
+| `max_ev` | 10 | 1–20 | 每次出界最多电几次，满了停止并上报 `escape` |
+| `gap_s` | 10 | 5–120 | 两次电击检查之间隔几秒 |
+| `day_max` | 100 | 1–200 | 任意 24 h 内最多几次 |
+
+没带的参数用默认值；任何一个超出范围，整条拒收（`status.err`）。范围写死在固件里。`ct/v1/all/stim` 只有 `enabled`。
 
 - 实际生效的许可 = `ct/v1/{id}/stim.enabled` **且** `ct/v1/all/stim.enabled`。
 - `ct/v1/{id}/stim` 从没收到过 → `false`（安全默认）。
 - `ct/v1/all/stim` 从没收到过 → 不起拦截作用。它是一键全关的总闸，后台初始化时应先发布一次 `{ "ver": 1, "enabled": true }`。
 - `enabled: true` 的意思是固件围栏逻辑**可以**警告和刺激，它本身永远不会引发刺激。
-- 固件 0.5.0 的围栏只报警（LED / 蜂鸣器），不电击：这个值只存储、只回报（`telemetry.stim`、`status.applied`），不产生任何效果。围栏报警**不受**这个许可控制，只看 `fence.enabled`。
+- 固件 0.5.0 ~ 0.7.x 的围栏只报警（LED / 蜂鸣器），不电击：这个值只存储、只回报（`telemetry.stim`、`status.applied`），不产生任何效果。
+- 固件 ≥ 0.8.0：许可打开时，报警期间可以电击（规则见 `FENCE_LOGIC.md` §11；第一版默认干跑）。围栏报警本身**不受**这个许可控制，只看 `fence.enabled`。
 
 ### 5.3 后台显示什么
 

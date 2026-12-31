@@ -963,7 +963,7 @@
  * 业务代码通过 ct_cfg() 取值，不直接用这些宏。
  * ========================================================================== */
 #ifndef CT_FW_VERSION
-#define CT_FW_VERSION "0.7.0-p1"     // 0.7.0：V1.1 硬件适配（CT_HW_REV）+ 软件低电量保护
+#define CT_FW_VERSION "0.8.0-p1"     // 0.8.0：报警期间电击（FENCE_LOGIC.md §11，默认干跑）；0.7.0：V1.1 硬件适配 + 低电量保护
 #endif
 
 /* ---- 深睡唤醒方式 ----
@@ -1009,6 +1009,53 @@
 #endif
 #ifndef CT_LOWBAT_SLEEP_S
 #define CT_LOWBAT_SLEEP_S 600
+#endif
+
+/* ---- 电击（0.8.0，FENCE_LOGIC.md §11，2026-12-31）----
+ * 报警期间、警戒模式里（GNSS 开着），刺激许可打开时：警告 warn_s → 检查 → 快响 1 s → pulses 发。
+ * 下面 5 个参数后台可以在 stim 下行里调（ct_config.c 校验），范围写死在这里。 */
+#ifndef CT_STIM_DRYRUN
+#define CT_STIM_DRYRUN 1              /* 1 = 干跑：流程、计数、上报都照常，只是不放电。确认无误后改 0 */
+#endif
+#define CT_STIM_WARN_S_DEF   10
+#define CT_STIM_WARN_S_MIN   3
+#define CT_STIM_WARN_S_MAX   60
+#define CT_STIM_PULSES_DEF   5
+#define CT_STIM_PULSES_MIN   1
+#define CT_STIM_PULSES_MAX   10
+#define CT_STIM_MAX_EV_DEF   10
+#define CT_STIM_MAX_EV_MIN   1
+#define CT_STIM_MAX_EV_MAX   20
+#define CT_STIM_GAP_S_DEF    10
+#define CT_STIM_GAP_S_MIN    5
+#define CT_STIM_GAP_S_MAX    120
+#define CT_STIM_DAY_MAX_DEF  100
+#define CT_STIM_DAY_MAX_MIN  1
+#define CT_STIM_DAY_MAX_MAX  200
+/* 固定的（不给后台调） */
+#ifndef CT_STIM_SHOT_GAP_MS
+#define CT_STIM_SHOT_GAP_MS  100      /* 两发起点的最小间隔：空载时 1 ms 第 2 发充电超时（12-31 实测），100 ms 能过 */
+#endif
+#ifndef CT_STIM_PREBEEP_MS
+#define CT_STIM_PREBEEP_MS   1000     /* 放电前快响多久 */
+#endif
+#ifndef CT_STIM_PREBEEP_ON_MS
+#define CT_STIM_PREBEEP_ON_MS 100     /* 快响：100 ms 响 / 100 ms 停 */
+#endif
+#ifndef CT_STIM_VBAT_MIN
+#define CT_STIM_VBAT_MIN     3.50f    /* 电池低于这个不放 */
+#endif
+#ifndef CT_STIM_MIN_ON_S
+#define CT_STIM_MIN_ON_S     30       /* GNSS 开了至少多久才放（余量 m ≤ 10 m） */
+#endif
+#ifndef CT_STIM_MIN_UP_S
+#define CT_STIM_MIN_UP_S     120      /* 开机至少多久才放 */
+#endif
+#ifndef CT_STIM_OUT_DD_M
+#define CT_STIM_OUT_DD_M     1.0f     /* 「还在往外走」：d 比 5 s 前又小了至少这么多 */
+#endif
+#ifndef CT_STIM_HV_READY_MS
+#define CT_STIM_HV_READY_MS  500      /* 开 12V（+50 ms）后最多再等多久 DONE 变高 */
 #endif
 
 #ifndef CT_CFG_HEARTBEAT_MIN

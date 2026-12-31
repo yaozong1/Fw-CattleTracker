@@ -11,6 +11,7 @@
 #include "gnss_diag.h"
 #include "ct_config.h"
 #include "fence_run.h"
+#include "stim_run.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -1959,6 +1960,8 @@ static bool fence_watch_run(TickType_t g0, const ct_report_t *pending, uint32_t 
                 }
             }
             bool alarm = fence_run_alarm();
+            bool   stim_have_d = false;                /* 0.8.0：给电击判断用 */
+            double stim_d = 0, stim_la = 0, stim_lo = 0;
             if (n > 0) {
                 qsort(la, n, sizeof(double), cmp_dbl);
                 qsort(lo, n, sizeof(double), cmp_dbl);
@@ -1967,6 +1970,7 @@ static bool fence_watch_run(TickType_t g0, const ct_report_t *pending, uint32_t 
                 gnss_last_location.lon_deg = mlo;
                 fence_eval_t fe = fence_run_watch_eval(mla, mlo, on_s);
                 alarm = fence_run_alarm();
+                if (fe.evaluated) { stim_have_d = true; stim_d = fe.d_m; stim_la = mla; stim_lo = mlo; }
 
                 ct_report_t rp = {
                     .reason = CT_REASON_FENCE, .gnss_tried = true, .fix_ok = true, .ttff_s = -1.0f,
@@ -2006,6 +2010,24 @@ static bool fence_watch_run(TickType_t g0, const ct_report_t *pending, uint32_t 
                 deep_s = 0;
             }
             fence_run_conn_blink(alarm);
+
+            /* ---- 0.8.0：电击（FENCE_LOGIC.md §11）：报警中每秒看一次，到了检查时间才动作 ---- */
+            {
+                stim_out_t so[2];
+                int ns = stim_run_tick(alarm, stim_have_d, stim_d, on_s, s_lowbat, so);
+                for (int k = 0; k < ns; ++k) {
+                    ct_report_t sr = {
+                        .reason = so[k].reason, .gnss_tried = true, .fix_ok = stim_have_d, .ttff_s = -1.0f,
+                        .fix = last_good, .act_event = "motion", .act_mg = -1,
+                        .still_min = track_still_min(ct_mono_s()),
+                        .fix_mono_s = ct_mono_s(), .fix_s = on_s,
+                        .stim_ev = so[k].ev,
+                    };
+                    if (stim_have_d) { sr.fix.lat_deg = stim_la; sr.fix.lon_deg = stim_lo; }
+                    upload_post(&sr, TRACK_RPT_FENCE);
+                }
+                if (ns) t_still = xTaskGetTickCount();   /* 放电 / 快响花了 1~2 s，不算静止 */
+            }
 
             if (!alarm) {
                 uint32_t dt = (uint32_t)((now - t_charge) * portTICK_PERIOD_MS / 1000U);

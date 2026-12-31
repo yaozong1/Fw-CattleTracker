@@ -62,6 +62,17 @@ uint32_t ct_stim_ver(void);
 uint32_t ct_all_stim_ver(void);
 bool     ct_stim_enabled(void);       /* 本机开关 */
 bool     ct_stim_effective(void);     /* 本机开关 AND 全群总闸（总闸没收到过 = 不拦截） */
+bool     ct_all_stim_enabled(void);   /* 全群总闸（没收到过 = true，不拦截） */
+
+/* 电击参数（0.8.0，随 ct/v1/{id}/stim 下发，FENCE_LOGIC.md §11.3）。没下发过 = 固件默认 */
+typedef struct {
+    uint8_t  warn_s;       /* 确认出界后先警告几秒 */
+    uint8_t  pulses;       /* 每次几发 */
+    uint8_t  max_ev;       /* 每次出界最多几次 */
+    uint8_t  gap_s;        /* 两次检查之间几秒 */
+    uint16_t day_max;      /* 滚动 24 h 上限 */
+} ct_stim_params_t;
+const ct_stim_params_t *ct_stim_params(void);
 const ct_dl_err_t *ct_last_err(void);
 
 /* ---- GNSS 诊断（一次性命令） ----

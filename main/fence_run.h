@@ -43,6 +43,8 @@ uint32_t fence_run_sleep_cap_s(bool latched);
 int      fence_run_report_due(void);
 void     fence_run_note_reported(void);     /* 上报成功后调用 */
 void     fence_run_conn_blink(bool on);     /* 醒着时 CONN_LED 也按报警节奏闪 */
+/* 0.8.0：放电前快响（on_ms 响 / on_ms 停，共 total_ms），完了恢复报警节奏。阻塞调用 */
+void     fence_run_prebeep(uint32_t total_ms, uint32_t on_ms);
 
 /* ---- 0.6.0：警戒模式（FENCE_LOGIC.md）---- */
 /* 快速定位之后要不要进警戒：d < W 或在界外（疑似），预算没用完，电池够（vbat<=0 不判电池）。

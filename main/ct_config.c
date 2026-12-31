@@ -18,6 +18,7 @@ static const char *TAG = "CTCFG";
 #define NVS_NS      "ct"
 #define NVS_KEY_DL  "dl"
 #define NVS_KEY_DIAG "diag"         /* 诊断单独存：不改 dl_state_t，已生效的配置不受影响 */
+#define NVS_KEY_STP  "stp"          /* 电击参数（0.8.0）单独存：不改 dl_state_t 的长度 */
 #define DL_MAGIC    0x43544431u     /* "CTD1"：结构体改了就换 magic，旧数据作废回默认 */
 #define NVS_KEY_FID  "fid"          /* 单只围栏 */
 #define NVS_KEY_FALL "fall"         /* 全群围栏 */
@@ -82,6 +83,31 @@ static ct_fence_t s_fence[2];
 static uint32_t   s_fv_ann[2];            /* 本次连网 fence_ver 宣告的版本（RAM，只在本轮有效） */
 RTC_DATA_ATTR static uint32_t s_fence_rej[2];   /* 被拒收过的版本：宣告的还是它就不再拉（省流量） */
 static ct_diag_req_t s_diag_req;          /* 本次连网收到、还没执行的诊断（RAM，只在本轮有效），ver 0 = 没有 */
+
+/* ---- 电击参数（0.8.0）---- */
+#define STP_MAGIC 0x53545031u       /* "STP1" */
+typedef struct { uint32_t magic; ct_stim_params_t p; } stp_store_t;
+static ct_stim_params_t s_stp;
+
+static void stp_defaults(ct_stim_params_t *p)
+{
+    p->warn_s  = CT_STIM_WARN_S_DEF;
+    p->pulses  = CT_STIM_PULSES_DEF;
+    p->max_ev  = CT_STIM_MAX_EV_DEF;
+    p->gap_s   = CT_STIM_GAP_S_DEF;
+    p->day_max = CT_STIM_DAY_MAX_DEF;
+}
+
+static void stp_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    stp_store_t v = { .magic = STP_MAGIC, .p = s_stp };
+    if (nvs_set_blob(h, NVS_KEY_STP, &v, sizeof(v)) != ESP_OK || nvs_commit(h) != ESP_OK) {
+        ESP_LOGE(TAG, "NVS 写入失败（电击参数）");
+    }
+    nvs_close(h);
+}
 
 static void state_defaults(void)
 {
@@ -162,6 +188,7 @@ void ct_cfg_load(void)
 {
     if (!s_fence_mtx) s_fence_mtx = xSemaphoreCreateRecursiveMutex();
     state_defaults();
+    stp_defaults(&s_stp);
     memset(s_fence, 0, sizeof(s_fence));
     s_fence[0].magic = s_fence[1].magic = FENCE_MAGIC;
     nvs_handle_t h;
@@ -173,6 +200,11 @@ void ct_cfg_load(void)
         }
         uint32_t dv = 0;
         if (nvs_get_u32(h, NVS_KEY_DIAG, &dv) == ESP_OK) s_diag_ver = dv;
+        stp_store_t sp;
+        size_t ssz = sizeof(sp);
+        if (nvs_get_blob(h, NVS_KEY_STP, &sp, &ssz) == ESP_OK && ssz == sizeof(sp) && sp.magic == STP_MAGIC) {
+            s_stp = sp.p;
+        }
         fence_load(h, 0);
         fence_load(h, 1);
         nvs_close(h);
@@ -183,6 +215,9 @@ void ct_cfg_load(void)
              (unsigned long)s_st.stim_ver, s_st.stim_en ? "ON" : "off",
              s_st.astim_set ? (s_st.astim_en ? "allowed" : "BLOCKED") : "未收到（不拦截）");
     if (s_diag_ver) ESP_LOGI(TAG, "GNSS 诊断：已执行过 v%lu", (unsigned long)s_diag_ver);
+    ESP_LOGI(TAG, "电击参数：警告 %u s｜每次 %u 发｜每次出界最多 %u 次｜间隔 %u s｜24 h 上限 %u｜%s",
+             s_stp.warn_s, s_stp.pulses, s_stp.max_ev, s_stp.gap_s, s_stp.day_max,
+             CT_STIM_DRYRUN ? "干跑（不放电）" : "真放电");
     ESP_LOGI(TAG, "围栏：单只 v%lu %s（%u 点）｜全群 v%lu %s（%u 点）",
              (unsigned long)s_fence[0].ver, fence_mode_str(s_fence[0].mode), s_fence[0].npts,
              (unsigned long)s_fence[1].ver, fence_mode_str(s_fence[1].mode), s_fence[1].npts);
@@ -192,6 +227,7 @@ const ct_cfg_t *ct_cfg(void)
 {
     if (!s_loaded) {          /* 防御：没调 ct_cfg_load 时也给出默认值 */
         state_defaults();
+        stp_defaults(&s_stp);
         s_loaded = true;
     }
     return &s_st.cfg;
@@ -200,6 +236,8 @@ const ct_cfg_t *ct_cfg(void)
 uint32_t ct_stim_ver(void)        { ct_cfg(); return s_st.stim_ver; }
 uint32_t ct_all_stim_ver(void)    { ct_cfg(); return s_st.astim_set ? s_st.astim_ver : 0; }
 bool     ct_stim_enabled(void)    { ct_cfg(); return s_st.stim_en != 0; }
+bool     ct_all_stim_enabled(void) { ct_cfg(); return !s_st.astim_set || s_st.astim_en; }
+const ct_stim_params_t *ct_stim_params(void) { ct_cfg(); return &s_stp; }
 bool     ct_stim_effective(void)
 {
     ct_cfg();
@@ -346,6 +384,31 @@ static void apply_switch(ct_dl_topic_t t, cJSON *o, uint32_t ver)
     }
     bool on = cJSON_IsTrue(en);
     if (t == CT_DL_STIM) {
+        /* 0.8.0：电击参数（没带的取默认；任何一个超范围整条拒收，许可也不改） */
+        static const struct { const char *k; uint16_t def, lo, hi; } P[] = {
+            { "warn_s",  CT_STIM_WARN_S_DEF,  CT_STIM_WARN_S_MIN,  CT_STIM_WARN_S_MAX  },
+            { "pulses",  CT_STIM_PULSES_DEF,  CT_STIM_PULSES_MIN,  CT_STIM_PULSES_MAX  },
+            { "max_ev",  CT_STIM_MAX_EV_DEF,  CT_STIM_MAX_EV_MIN,  CT_STIM_MAX_EV_MAX  },
+            { "gap_s",   CT_STIM_GAP_S_DEF,   CT_STIM_GAP_S_MIN,   CT_STIM_GAP_S_MAX   },
+            { "day_max", CT_STIM_DAY_MAX_DEF, CT_STIM_DAY_MAX_MIN, CT_STIM_DAY_MAX_MAX },
+        };
+        uint32_t val[5];
+        for (int i = 0; i < 5; ++i) {
+            bool present = false;
+            val[i] = P[i].def;
+            if (!get_uint(o, P[i].k, P[i].lo, P[i].hi, &val[i], &present)) {
+                char why[64];
+                snprintf(why, sizeof(why), "%s must be an integer %u-%u", P[i].k, P[i].lo, P[i].hi);
+                reject(t, ver, why);
+                return;
+            }
+        }
+        s_stp.warn_s  = (uint8_t)val[0];
+        s_stp.pulses  = (uint8_t)val[1];
+        s_stp.max_ev  = (uint8_t)val[2];
+        s_stp.gap_s   = (uint8_t)val[3];
+        s_stp.day_max = (uint16_t)val[4];
+        stp_save();
         s_st.stim_ver = ver;
         s_st.stim_en  = on;
     } else {
@@ -358,6 +421,10 @@ static void apply_switch(ct_dl_topic_t t, cJSON *o, uint32_t ver)
     ESP_LOGW(TAG, "已应用 %s v%lu：%s  →  实际刺激许可 %s",
              topic_name(t), (unsigned long)ver, on ? "ON" : "off",
              ct_stim_effective() ? "ON" : "off");
+    if (t == CT_DL_STIM) {
+        ESP_LOGW(TAG, "  电击参数：警告 %u s｜每次 %u 发｜每次出界最多 %u 次｜间隔 %u s｜24 h 上限 %u",
+                 s_stp.warn_s, s_stp.pulses, s_stp.max_ev, s_stp.gap_s, s_stp.day_max);
+    }
 }
 
 static void apply_diag(cJSON *o, uint32_t ver)
@@ -574,7 +641,9 @@ static void downlink_apply(ct_dl_topic_t t, const char *payload, int len)
         } else if (t == CT_DL_STIM && (s_st.stim_ver || s_st.stim_en)) {
             s_st.stim_ver = 0;
             s_st.stim_en  = 0;
-            ESP_LOGW(TAG, "stim 被清空 → 本机许可关闭");
+            stp_defaults(&s_stp);
+            stp_save();
+            ESP_LOGW(TAG, "stim 被清空 → 本机许可关闭，电击参数恢复默认");
         } else if (t == CT_DL_ALL_STIM && s_st.astim_set) {
             s_st.astim_set = s_st.astim_en = 0;
             s_st.astim_ver = 0;

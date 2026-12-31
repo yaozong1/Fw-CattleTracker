@@ -98,6 +98,20 @@ static void buzzer_awake(bool on)
     }
 }
 
+void fence_run_prebeep(uint32_t total_ms, uint32_t on_ms)
+{
+    if (s_buz_timer) esp_timer_stop(s_buz_timer);
+    if (on_ms < 10) on_ms = 10;
+    for (uint32_t t = 0; t < total_ms; t += 2 * on_ms) {
+        buzzer_set(true);
+        vTaskDelay(pdMS_TO_TICKS(on_ms));
+        buzzer_set(false);
+        vTaskDelay(pdMS_TO_TICKS(on_ms));
+    }
+    buzzer_set(false);
+    if (s_sm.st == FENCE_ST_ALARM) buzzer_awake(true);
+}
+
 /* ---------------- 状态 ---------------- */
 
 /* 0 不在报警 / 1 报警中。0.6.0：returning 不再单独上报（警戒里只持续几秒），赶上正常上报就带上 */

@@ -4,6 +4,30 @@
 
 ---
 
+## 0.8.0-p1：报警期间电击（2026-12-31，默认干跑，ESP-IDF 编译通过 + 判断逻辑主机测试，未上板）
+
+设计见 `FENCE_LOGIC.md` §11，协议见 `MQTT_PROTOCOL.md` §4.1 / §4.2 / §5.2。
+
+流程：确认出界 → 报警 `warn_s`（10 s）→ 检查（许可 / 低电量 / 电池 ≥ 3.50 V / 定位可信 / 在线外 / 5 s 内又往外 ≥ 1 m / 24 h 次数）
+→ 快响 1 s（100/100 ms）→ `pulses`（5）发、间隔 100 ms → 每 `gap_s`（10 s）再查 → 本次出界满 `max_ev`（10）次停止并报 `escape`；滚动 24 h 上限 `day_max`（100）。
+只在警戒模式里判断（报警静止阶段 GNSS 关着，不放）。**`CT_STIM_DRYRUN = 1`（默认）只走流程不放电**。
+
+| 文件 | 改动 |
+|---|---|
+| `hardware_config.h` | `CT_STIM_DRYRUN`、5 个可调参数的默认 / 范围、固定参数（发间隔 100 ms、快响 1 s、电池 3.50 V、GNSS ≥ 30 s、开机 ≥ 120 s、往外 1.0 m、高压就绪 500 ms）；固件 0.8.0-p1 |
+| `ct_config.c/.h` | stim 下行带参数（没带取默认，超范围整条拒收），存 NVS `stp`；`ct_stim_params()`、`ct_all_stim_enabled()`；stim 被清空时参数回默认 |
+| `stim_run.c/.h`（新） | 判断 + 事件计数（RTC）+ 滚动 24 h（24 个小时桶，RTC + NVS `stday`）；status `stim`、telemetry `fence.stim_n` / `fence.escape` |
+| `fence_hv.c/.h`（新） | 生产固件的一次放电，时序和止损照抄 STIM_TEST 的 `fire()` |
+| `fence_run.c/.h` | `fence_run_prebeep()` 快响 |
+| `mqtt_module.c` | 警戒模式每秒调 `stim_run_tick()`，结果投递上报（stim / stim_sup / escape） |
+| `ct_proto.c/.h` | 新 reason `stim` / `stim_sup` / `escape`、telemetry `stim_ev`、status `stim` |
+| `MQTT_PROTOCOL.md` / `_zh.md`、`FENCE_LOGIC.md` §11 | 同步 |
+
+FleetManager（同日）：Control 里电击开关下加 5 个参数 + "Send stimulus settings"，显示项圈回报的 `status.stim`（含 DRY RUN 标记、24 h 次数）；
+Recent reports 里 stim / stim_sup / escape 的明细；Overview「需要处理」显示 ESCAPED 和本次电击次数；`/api/collar/control` 校验参数。
+
+---
+
 ## STIM_TEST 连发间隔 1 ms → 100 ms（2026-12-31）
 
 V1.1（CT-004）空载跑 STIM_TEST：第 1 发 5.37 ms 正常，第 2 发 `chg_timeout`（止损生效，只打 2 发，板子无异常）。

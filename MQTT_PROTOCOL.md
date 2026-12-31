@@ -133,7 +133,7 @@ acknowledgement of what the device is now running.
 | `ts_src` | string | `gnss` (from RMC date+time this cycle) · `net` (modem network time this cycle) · `rtc` (device clock, set by an earlier `gnss`/`net` sync and kept running through deep sleep) · `none` (never synced since power-on) |
 | `boot` | int | Power-on counter (NVS). Increments on every cold boot / reset, not on deep-sleep wake |
 | `seq` | int | Message counter within this `boot`, starts at 1. Dedup key = (`id`, `boot`, `seq`) |
-| `reason` | string | `motion` · `heartbeat` · `boot` (first report after power-on) · `manual` (IO0 double-click) · `fence` (fence alarm entered or cleared, §5.4; before 0.6.0 also on `returning`) · `alarm` (fw ≥ 0.5.6: periodic position while alarming; fw ≥ 0.6.2: every 30 s while the animal moves, every 10 min while still, every 5 min on low battery) · `low_bat` (fw ≥ 0.7.0: battery fell below 3.40 V; sent once (no fix), after which the collar stops connecting until the battery is back to ≥ 3.50 V; below 3.20 V it only sleeps. On V1.1 the hardware cuts all power at about 3.07 V and powers up again at about 3.60 V — a long offline period followed by a `boot` report is expected) |
+| `reason` | string | `motion` · `heartbeat` · `boot` (first report after power-on) · `manual` (IO0 double-click) · `fence` (fence alarm entered or cleared, §5.4; before 0.6.0 also on `returning`) · `alarm` (fw ≥ 0.5.6: periodic position while alarming; fw ≥ 0.6.2: every 30 s while the animal moves, every 10 min while still, every 5 min on low battery) · `stim` (fw ≥ 0.8.0: a stimulus was delivered — or would have been, in dry-run firmware; details in `stim_ev`) · `stim_sup` (fw ≥ 0.8.0: a stimulus check failed and nothing was delivered; `stim_ev.why` says why; reported once per reason per escape event) · `escape` (fw ≥ 0.8.0: `max_ev` stimuli delivered in this escape event, stimulation stopped, alarm continues — needs a person) · `low_bat` (fw ≥ 0.7.0: battery fell below 3.40 V; sent once (no fix), after which the collar stops connecting until the battery is back to ≥ 3.50 V; below 3.20 V it only sleeps. On V1.1 the hardware cuts all power at about 3.07 V and powers up again at about 3.60 V — a long offline period followed by a `boot` report is expected) |
 | `gps` | object \| `null` | `null` when no fix was obtained this cycle |
 | `gps.lat` / `gps.lng` | number | degrees |
 | `gps.alt` | number | metres above MSL (from GGA); omitted if unavailable |
@@ -154,11 +154,13 @@ acknowledgement of what the device is now running.
 | `act.still_min` | int | minutes since last `motion` classification |
 | `net.rssi` | int | dBm, from `AT+CSQ`; omitted if unknown |
 | `stim` | bool | effective stimulus permission on the device (§5.2) |
+| `stim_ev` | object, optional | fw ≥ 0.8.0, only with `reason` = `stim` / `stim_sup` / `escape`: `{ "n": 3, "day_n": 7, "pulses": 5, "shots": 5, "chg_us": [5360, …], "d_m": -8.4, "dd_m": -2.1, "dry": true, "why": "" }`. `n` = stimuli so far in this escape event, `day_n` = in the last 24 h, `pulses` = planned, `shots` = actually fired (0 in dry run), `chg_us` = charge time of each shot (µs, −1 = timeout), `d_m` = distance to the fence (negative = outside), `dd_m` = change of `d_m` over the last 5 s (negative = moving further out), `dry` = dry-run firmware (nothing fired), `why` = reason code (`perm` · `lowbat` · `vbat` · `fix` · `inside` · `not_out` · `day` for `stim_sup`; `hv_not_ready` · `chg_timeout` · `chg_early` · `done_low_before` for a failed `stim`; empty otherwise). See `FENCE_LOGIC.md` §11 |
 | `fence` | object, optional | fw ≥ 0.5.0, present only when a fence is in effect: `{ "st": "alarm", "d_m": -42.3, "src": "all", "ver": 3, "alarm_s": 340 }` |
 | `fence.st` | string | `safe` (inside by > W; before 0.6.0: > U) · `near` (inside by ≤ W) · `suspect` (outside by ≤ U, or by > U but not yet confirmed) · `alarm` (confirmed outside) · `returning` (fw ≥ 0.5.6: alarming, but a fix is already back inside; waiting for confirmation) · `none` (not evaluated since the fence changed) |
 | `fence.watch` | bool, optional | fw ≥ 0.6.0: `true` = this report was built in watch mode (GNSS on, one decision per second) |
 | `fence.alarm_s` | int, optional | fw ≥ 0.5.6: seconds since the alarm started (only while `alarm` / `returning`) |
 | `fence.d_m` | number | distance of this round's fix to the boundary in metres, **positive inside**. Omitted when there was no accepted fix this round |
+| `fence.stim_n` / `fence.escape` | int / bool, optional | fw ≥ 0.8.0, during an alarm: stimuli so far in this escape event (only when > 0); `true` once `max_ev` is reached and stimulation has stopped |
 | `fence.src` / `fence.ver` | string / int | whether the effective fence is the per-collar (`id`) or herd-wide (`all`) one, and its version |
 
 ### 4.2 `status` (retained)
@@ -182,6 +184,7 @@ acknowledgement of what the device is now running.
 | `applied.*_ver` | version of each downlink currently in effect; `0` = never received (using firmware defaults) |
 | `cfg` | the **effective** configuration (after defaults and validation) |
 | `err` | `null`, or `{ "topic": "config", "ver": 4, "reason": "heartbeat_min must be an integer 5-1440" }` for the last rejected downlink. `topic` is `config` · `stim` · `all/stim` · `diag` · `fence` · `all/fence` · `fence_ver` · `all/fence_ver`. Cleared when a later message on the same topic is applied |
+| `stim` | fw ≥ 0.8.0: `{ "en": true, "all_en": false, "warn_s": 10, "pulses": 5, "max_ev": 10, "gap_s": 10, "day_max": 100, "day_n": 3, "dry": true }` — this collar's own switch (`en`), the herd switch (`all_en`; `true` if never received), the stimulus parameters in effect (§5.2), stimuli in the last 24 h (`day_n`) and whether the firmware is a dry run |
 | `diag` | only on firmware built with the GNSS diagnostic (§5.5), and only once a diagnostic has been run: `running` while it runs, then the summary of the last one (kept in flash). Absent otherwise |
 
 Because it is retained, `status` always holds the device's latest known
@@ -189,9 +192,8 @@ identity, firmware and applied versions — even while it sleeps.
 
 ### 4.3 `event` — reserved
 
-Planned types once fence logic exists: `warning`, `stimulus`,
-`stim_suppressed`, `escape`, `fence_fault`, `low_battery`.
-Format will be defined with the fence design.
+Not used. Fence and stimulus events are telemetry `reason`s instead:
+`fence` / `alarm` (§5.4), `stim` / `stim_sup` / `escape` (fw ≥ 0.8.0, `telemetry.stim_ev`), `low_bat`.
 
 ---
 
@@ -248,8 +250,19 @@ report. Backend effect: a collar in a dead zone goes "offline" after
 ### 5.2 `stim` and `all/stim`
 
 ```json
-{ "ver": 2, "enabled": false }
+{ "ver": 4, "enabled": true, "warn_s": 10, "pulses": 5, "max_ev": 10, "gap_s": 10, "day_max": 100 }
 ```
+
+| Field | Default | Range | Meaning (fw ≥ 0.8.0, `ct/v1/{id}/stim` only) |
+|---|---|---|---|
+| `warn_s` | 10 | 3–60 | seconds of alarm (warning) after the escape is confirmed before the first stimulus check |
+| `pulses` | 5 | 1–10 | pulses per stimulus (≥ 100 ms apart) |
+| `max_ev` | 10 | 1–20 | stimuli per escape event; then stop and report `escape` |
+| `gap_s` | 10 | 5–120 | seconds between stimulus checks |
+| `day_max` | 100 | 1–200 | stimuli in any rolling 24 h |
+
+Missing parameters take the default; a value out of range rejects the whole message (`status.err`).
+The ranges are fixed in firmware. `ct/v1/all/stim` carries only `enabled`.
 
 - Effective permission = `ct/v1/{id}/stim.enabled` **AND** `ct/v1/all/stim.enabled`.
 - `ct/v1/{id}/stim` never received → `false` (safe default).
@@ -257,9 +270,11 @@ report. Backend effect: a collar in a dead zone goes "offline" after
   backend should publish `{ "ver": 1, "enabled": true }` once at setup).
 - `enabled: true` means the firmware fence logic **may** warn and stimulate.
   It never causes a stimulus by itself.
-- Firmware 0.5.0 fences only alarm (LED / buzzer), never stimulate: the value is
+- Firmware 0.5.0 – 0.7.x fences only alarm (LED / buzzer), never stimulate: the value is
   stored and reported (`telemetry.stim`, `status.applied`) but has no effect.
-  Fence alarms are **not** gated by this permission, only by `fence.enabled`.
+  Firmware ≥ 0.8.0 may stimulate during an alarm when the permission is on (rules in
+  `FENCE_LOGIC.md` §11; the first build is a dry run). Fence alarms themselves are **not**
+  gated by this permission, only by `fence.enabled`.
 
 ### 5.3 What the backend shows
 

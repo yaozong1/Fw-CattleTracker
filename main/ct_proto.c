@@ -23,6 +23,7 @@
 #include "gnss_diag.h"
 #include "fence_run.h"
 #include "gpio_module.h"
+#include "stim_run.h"
 #if STIM_TEST
 #include "stim_test.h"
 #endif
@@ -206,6 +207,9 @@ const char *ct_reason_str(ct_reason_t r)
         case CT_REASON_ALARM:     return "alarm";
         case CT_REASON_STIM_TEST: return "stim_test";
         case CT_REASON_LOW_BAT:   return "low_bat";
+        case CT_REASON_STIM:      return "stim";
+        case CT_REASON_STIM_SUP:  return "stim_sup";
+        case CT_REASON_ESCAPE:    return "escape";
         default:                  return "none";
     }
 }
@@ -254,6 +258,8 @@ static char *build_status(const char *iccid)
     cJSON_AddNumberToObject(a, "fence_ver", ct_fence_ver());
     cJSON_AddNumberToObject(a, "all_fence_ver", ct_all_fence_ver());
     cJSON_AddNumberToObject(a, "diag_ver", ct_diag_ver());
+
+    stim_run_add_status_json(o);   /* 0.8.0："stim": {en, all_en, 参数, day_n, dry} */
 
     cJSON *g = cJSON_AddObjectToObject(o, "cfg");
     cJSON_AddNumberToObject(g, "heartbeat_min", c->heartbeat_min);
@@ -361,6 +367,27 @@ static char *build_telemetry(const ct_report_t *r, int rssi_dbm, uint32_t seq)
     cJSON_AddBoolToObject(o, "stim", ct_stim_effective());
 
     fence_run_add_json(o);    /* "fence": {st, d_m, src, ver}；没有生效的围栏就没有 */
+    {
+        cJSON *fo = cJSON_GetObjectItemCaseSensitive(o, "fence");
+        if (fo) stim_run_add_fence_json(fo);   /* 0.8.0：stim_n / escape */
+    }
+
+    if (r->stim_ev.has) {     /* 0.8.0：电击事件明细 */
+        const ct_stim_ev_t *e = &r->stim_ev;
+        cJSON *se = cJSON_AddObjectToObject(o, "stim_ev");
+        cJSON_AddNumberToObject(se, "n", e->n);
+        cJSON_AddNumberToObject(se, "day_n", e->day_n);
+        cJSON_AddNumberToObject(se, "pulses", e->pulses);
+        cJSON_AddNumberToObject(se, "shots", e->shots);
+        if (e->shots > 0) {
+            cJSON *ca = cJSON_AddArrayToObject(se, "chg_us");
+            for (int i = 0; i < e->shots && i < 10; ++i) cJSON_AddItemToArray(ca, cJSON_CreateNumber(e->chg_us[i]));
+        }
+        cJSON_AddNumberToObject(se, "d_m", rnd(e->d_m, 10));
+        if (!isnan(e->dd_m)) cJSON_AddNumberToObject(se, "dd_m", rnd(e->dd_m, 10));
+        cJSON_AddBoolToObject(se, "dry", e->dry);
+        cJSON_AddStringToObject(se, "why", e->why);
+    }
 
 #if STIM_TEST
     cJSON_AddTrueToObject(o, "test");                  /* 测试固件发的上报都带这个标记 */
