@@ -70,7 +70,7 @@ static void nvs_save(void)
 }
 
 /* ---------------- 报警输出（醒着的时候） ----------------
- * 只管 ESP_LED（蜂鸣器）。CONN_LED 醒着时照常做开机 / 上报指示，报警闪烁只在 light sleep 里。 */
+ * 只管蜂鸣器（buzzer_set：V1.1 = IO18，V1.0 = ESP_LED 模拟）。CONN_LED 醒着时照常做开机 / 上报指示，报警闪烁只在 light sleep 里。 */
 static bool buz_level(int64_t ms)
 {
     return (ms % (CT_ALARM_BUZ_ON_MS + CT_ALARM_BUZ_OFF_MS)) < CT_ALARM_BUZ_ON_MS;
@@ -80,7 +80,7 @@ static void buz_cb(void *arg)
 {
     (void)arg;
     int64_t ms = esp_timer_get_time() / 1000;
-    gpio_set_level(LED_ESP_PIN, buz_level(ms) ? 1 : 0);
+    buzzer_set(buz_level(ms));
     if (s_conn_blink) gpio_set_level(LED_CONN_PIN, (ms % CT_ALARM_CONN_PERIOD_MS) < CT_ALARM_CONN_ON_MS ? 1 : 0);
 }
 
@@ -94,7 +94,7 @@ static void buzzer_awake(bool on)
     if (on) {
         esp_timer_start_periodic(s_buz_timer, 50 * 1000);
     } else {
-        gpio_set_level(LED_ESP_PIN, 0);
+        buzzer_set(false);
     }
 }
 
@@ -498,7 +498,7 @@ int fence_alarm_light_sleep(uint32_t seconds, bool stop_on_motion, bool stop_on_
     }
     if (stop_on_motion || stop_on_ri) esp_sleep_enable_gpio_wakeup();
 
-    ESP_LOGW(TAG, "报警中：light sleep 最多 %lu s（CONN_LED 闪、ESP_LED 模拟蜂鸣器）%s%s",
+    ESP_LOGW(TAG, "报警中：light sleep 最多 %lu s（CONN_LED 闪、蜂鸣器间歇响）%s%s",
              (unsigned long)seconds, stop_on_motion ? "，动一下就提前醒" : "",
              stop_on_ri ? "，模组在线、来下行（RI）就醒" : "");
     uart_wait_tx_idle_polling(CONFIG_ESP_CONSOLE_UART_NUM);
@@ -517,7 +517,7 @@ int fence_alarm_light_sleep(uint32_t seconds, bool stop_on_motion, bool stop_on_
 
         int64_t ms = (now - t0) / 1000;
         gpio_set_level(LED_CONN_PIN, (ms % CT_ALARM_CONN_PERIOD_MS) < CT_ALARM_CONN_ON_MS ? 1 : 0);
-        gpio_set_level(LED_ESP_PIN,  (ms % buz_period) < CT_ALARM_BUZ_ON_MS ? 1 : 0);
+        buzzer_set((ms % buz_period) < CT_ALARM_BUZ_ON_MS);
 
         int64_t next = to_edge(ms, CT_ALARM_CONN_ON_MS, CT_ALARM_CONN_PERIOD_MS);
         int64_t nb   = to_edge(ms, CT_ALARM_BUZ_ON_MS, buz_period);
@@ -537,7 +537,7 @@ int fence_alarm_light_sleep(uint32_t seconds, bool stop_on_motion, bool stop_on_
     }
 
     gpio_set_level(LED_CONN_PIN, 0);
-    gpio_set_level(LED_ESP_PIN, 0);
+    buzzer_set(false);
     if (stop_on_motion) gpio_wakeup_disable(MOTION_SENSOR_INT1_PIN);
     if (stop_on_ri) {
         gpio_wakeup_disable(MODEM_RI_PIN);

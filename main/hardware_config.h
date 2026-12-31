@@ -13,6 +13,16 @@
  * 本板没有 CAN / RS485 / IGN / Immobilizer 光耦，相关代码已在移植时裁剪。
  * ===================================================================== */
 
+/* ---------------- 硬件版本（2026-12-25，分支 TrackerV1.1_Fw） ----------------
+ * 10 = V1.0（CT-001 / CT-002）：IO4 飞线做充电检测（拆 R50），ESP_LED（IO46）模拟蜂鸣器
+ * 11 = V1.1（KiCad 分支 p1.1）：和 V1.0 比只多了 4 个脚 ——
+ *        IO21 CHRG_DET（CN3163 ~CHRG）/ IO26 DONE_DET（~DONE）/ IO16 CHG_ISET（充电电流）/ IO18 BUZZER（Q10 低边）
+ *      IO4 接回 GNSS JAM_IND（R50 装回），不能再当充电检测读。
+ * 这个分支默认 11；给 V1.0 的板子编固件时改成 10（其余代码不用动）。 */
+#ifndef CT_HW_REV
+#define CT_HW_REV 11
+#endif
+
 /* ---------------- 按键 / 指示灯 ---------------- */
 #ifndef BUTTON_PIN
 #define BUTTON_PIN 0                 // IO0  -> SW2 到 GND，内部上拉，低有效
@@ -178,14 +188,59 @@
 #ifndef GNSS_JAMIND_PIN
 #define GNSS_JAMIND_PIN 4            // IO4  <- JAM_IND（0.6.0 起改作充电检测，见 CHG_DET_PIN）
 #endif
-/* 充电检测（0.6.0）：拆掉 R50（JAM_IND 0Ω），IO4 经肖特基接 CN3163 ~CHRG（7 脚，开漏，充电中拉低）。
- * 读的时候才开内部上拉（约 45 kΩ），读完关掉：充电中 IO4 = 低，其他 = 高。
- * 没改板的项圈 IO4 还连着 GNSS JAM_IND，读数没有意义：这种板子把 CT_CHG_DET 设成 0。 */
+/* 充电检测
+ * V1.0（0.6.0）：拆掉 R50（JAM_IND 0Ω），IO4 经肖特基接 CN3163 ~CHRG（7 脚，开漏，充电中拉低）。
+ *   没改板的项圈 IO4 还连着 GNSS JAM_IND，读数没有意义：这种板子把 CT_CHG_DET 设成 0。
+ * V1.1：~CHRG → 肖特基 → IO21，~DONE → 肖特基 → IO26（两路都是开漏、低有效）。
+ *   CHRG 低 = 充电中；DONE 低 = 充满；都高 = 没接充电器 / 充电器没输出；都低不应出现（记日志，报 "err"）。
+ * 两版读法一样：读的时候才开内部上拉（约 45 kΩ），读完关掉（深睡不漏电）。 */
 #ifndef CT_CHG_DET
 #define CT_CHG_DET 1
 #endif
+#if CT_HW_REV >= 11
+#ifndef CHG_DET_PIN
+#define CHG_DET_PIN 21               // IO21 <- CHRG_DET（CN3163 ~CHRG）
+#endif
+#ifndef CHG_DONE_PIN
+#define CHG_DONE_PIN 26              // IO26 <- DONE_DET（CN3163 ~DONE）。没开 PSRAM，IO26 是普通 GPIO
+#endif
+/* 充电电流：CN3163 ISET → IO16（ADC2_CH5）。I(mA) = V_ISET(mV) / R62(Ω) × 986。
+ * R62 现在 2 kΩ（设定约 0.59 A，满电流时 V_ISET ≈ 1.2 V）。只在充电中有意义。
+ * ADC2：以后开 Wi-Fi 会冲突，现在不用 Wi-Fi，没影响。 */
+#ifndef CHG_ISET_PIN
+#define CHG_ISET_PIN 16
+#endif
+#ifndef CHG_ISET_ADC2_CH
+#define CHG_ISET_ADC2_CH 5           // ADC2_CHANNEL_5 = GPIO16
+#endif
+#ifndef CHG_ISET_R_OHM
+#define CHG_ISET_R_OHM 2000          // R62
+#endif
+#ifndef CHG_ISET_K
+#define CHG_ISET_K 986               // CN3163 规格书系数
+#endif
+#else
 #ifndef CHG_DET_PIN
 #define CHG_DET_PIN 4
+#endif
+#endif
+
+/* ---------------- 蜂鸣器 ----------------
+ * V1.1：IO18 → R109 → Q10 AO3400A 低边开关（蜂鸣器接 VBAT），R110 100k 下拉（深睡 / 复位时不响），D29 续流。高 = 响。
+ * V1.0：没有蜂鸣器驱动，ESP_LED（IO46）模拟（报警时间歇亮）。
+ * 代码里一律调 buzzer_set()（gpio_module.c），不要直接写引脚。 */
+#if CT_HW_REV >= 11
+#ifndef BUZZER_PIN
+#define BUZZER_PIN 18
+#endif
+#endif
+/* 0 = 有源蜂鸣器（IO18 直接开关）；1 = 无源（IO18 出 PWM，频率 CT_BUZZER_FREQ_HZ）。
+ * 注意：无源模式用 LEDC，light sleep 期间 PWM 会停 → 报警静止阶段（light sleep）不响，要用无源的话再改。 */
+#ifndef CT_BUZZER_PASSIVE
+#define CT_BUZZER_PASSIVE 0
+#endif
+#ifndef CT_BUZZER_FREQ_HZ
+#define CT_BUZZER_FREQ_HZ 2700
 #endif
 
 // 兼容旧命名
@@ -897,7 +952,7 @@
  * 业务代码通过 ct_cfg() 取值，不直接用这些宏。
  * ========================================================================== */
 #ifndef CT_FW_VERSION
-#define CT_FW_VERSION "0.6.2-p1"
+#define CT_FW_VERSION "0.7.0-p1"     // 0.7.0：V1.1 硬件适配（CT_HW_REV）+ 软件低电量保护
 #endif
 
 /* ---- 深睡唤醒方式 ----
@@ -913,7 +968,36 @@
 #endif
 
 #ifndef CT_HW_NAME
+#if CT_HW_REV >= 11
+#define CT_HW_NAME "Cattle_T-1.1"     // status.hw
+#else
 #define CT_HW_NAME "Cattle_T"
+#endif
+#endif
+
+/* ---- 软件低电量保护（V1.1，2026-12-25）----
+ * V1.1 的 U30 比较器在电池约 3.07 V 时直接切掉 5V0 → 整机断电（充到约 3.60 V 才重新上电，= 冷启动）。
+ * 固件在它之上加两档（电压在模组关着时量）：
+ *   < CT_LOWBAT_NET_V  （3.40）：不联网。进入的那一刻先发一条 reason = "low_bat"（不定位，成功失败只试一次）。
+ *                               本地照常：运动判定、定位、围栏判定、报警蜂鸣器。
+ *   < CT_LOWBAT_DEEP_V （3.20）：再加上不开 GNSS、不开高压、不处理报警，每 CT_LOWBAT_SLEEP_S 醒来量一次电压。
+ *   回升：深度保护 ≥ CT_LOWBAT_DEEP_EXIT_V（3.40）回到「不联网」；≥ CT_LOWBAT_EXIT_V（3.50）恢复正常。
+ *         不联网那档多留 0.1 V 回差：电压在 3.40 附近来回跳时不会反复报 low_bat。
+ * 焊了 R112（模组直接接电池，EG800K 最低约 3.3 V）的板子也靠 3.40 这一档保护。 */
+#ifndef CT_LOWBAT_NET_V
+#define CT_LOWBAT_NET_V 3.40f
+#endif
+#ifndef CT_LOWBAT_DEEP_V
+#define CT_LOWBAT_DEEP_V 3.20f
+#endif
+#ifndef CT_LOWBAT_DEEP_EXIT_V
+#define CT_LOWBAT_DEEP_EXIT_V 3.40f
+#endif
+#ifndef CT_LOWBAT_EXIT_V
+#define CT_LOWBAT_EXIT_V 3.50f
+#endif
+#ifndef CT_LOWBAT_SLEEP_S
+#define CT_LOWBAT_SLEEP_S 600
 #endif
 
 #ifndef CT_CFG_HEARTBEAT_MIN
@@ -976,7 +1060,8 @@
  * 报警输出：
  *   CONN_LED（IO45）：报警时闪烁（亮 CT_ALARM_CONN_ON_MS / 每 CT_ALARM_CONN_PERIOD_MS）。
  *                     平时的指示（开机、按键、上报）也都在这颗灯上。
- *   ESP_LED（IO46）  ：只用来模拟蜂鸣器驱动，报警时间歇亮（CT_ALARM_BUZ_ON_MS 亮 /
+ *   蜂鸣器（buzzer_set）：V1.1 = IO18 真驱动；V1.0 = ESP_LED（IO46）模拟。下面说的 ESP_LED 指 V1.0。
+ *   ESP_LED（IO46）  ：V1.0 只用来模拟蜂鸣器驱动，报警时间歇亮（CT_ALARM_BUZ_ON_MS 亮 /
  *                     CT_ALARM_BUZ_OFF_MS 灭），其他时候一律不亮。
  *                     IO46 是 strapping 脚但只在 IO0=低（下载模式）时要求为低，上电不受影响；
  *                     IO45 决定 VDD_SPI 电压，复位时不能被拉高，所以不接蜂鸣器。
@@ -1074,7 +1159,7 @@
 #define CT_ALARM_CONN_ON_MS 100
 #endif
 #ifndef CT_ALARM_BUZ_ON_MS
-#define CT_ALARM_BUZ_ON_MS 1000       // 蜂鸣器（ESP_LED 模拟）响 1 s
+#define CT_ALARM_BUZ_ON_MS 1000       // 蜂鸣器响 1 s（V1.0 是 ESP_LED 模拟）
 #endif
 #ifndef CT_ALARM_BUZ_OFF_MS
 #define CT_ALARM_BUZ_OFF_MS 2000      // 停 2 s

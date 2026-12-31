@@ -4,6 +4,27 @@
 
 ---
 
+## 0.7.0-p1：V1.1 硬件适配 + 软件低电量保护（2026-12-25，分支 `TrackerV1.1_Fw`，ESP-IDF 5.3.2 编译通过，未上板）
+
+依据：`TODO.md` 1.0 节、KiCad `p1.1`（逐脚核对 U25：和 V1.0 比只多了 IO16 / IO18 / IO21 / IO26 四个网络，其余不变）。
+编译验证：默认（V1.1）、`CT_HW_REV=10`、`CT_BUZZER_PASSIVE=1`、`STIM_TEST=1`、`BUZZER_TEST=1` 五种都编译通过，新代码没有新告警。
+
+| 文件 | 改动 |
+|---|---|
+| `hardware_config.h` | `CT_HW_REV`（10 / 11，默认 11）；V1.1：`CHG_DET_PIN` 21、`CHG_DONE_PIN` 26、`CHG_ISET_PIN` 16（ADC2_CH5，R62 = 2 kΩ，系数 986）、`BUZZER_PIN` 18；`CT_BUZZER_PASSIVE`（0 有源 / 1 无源 PWM `CT_BUZZER_FREQ_HZ` 2.7 kHz）；`CT_LOWBAT_*`；`CT_HW_NAME` V1.1 = `Cattle_T-1.1`；固件版本 0.7.0-p1 |
+| `gpio_module.c/.h` | `chg_det_state()`（none / chg / full / err，V1.1 读 IO21 + IO26，读时才开上拉）；`chg_det_read()` 保留（只回答"在充电吗"）；`buzzer_set()`（V1.1 = IO18，V1.0 = ESP_LED 模拟）；`gpio_init()` 配 IO18（先写低再切输出）和 IO16/21/26（浮空输入）；IO18 加进 `light_sleep_keep_pins()`；深睡前关蜂鸣器 |
+| `battery_module.c/.h` | `chg_current_ma()`：ADC2_CH5、6 dB 衰减、16 次平均，I = mV × 986 / 2000 |
+| `fence_run.c` / `stim_test.c` / `buzzer_test.c` | 蜂鸣器全部改走 `buzzer_set()`。V1.1 上 ESP_LED 不再跟着报警闪 |
+| `ct_proto.c/.h` | telemetry `bat` 加 `chg_st`、充电中加 `ichg_ma`（只有 V1.1；`bat.chg` 不变）；新 `reason` = `low_bat` |
+| `mqtt_module.c` | 低电量保护：每轮开头（模组关着时）量电压。< 3.40 V 不联网（进入时先报一条 `low_bat`，不定位，只试一次；本地运动 / 定位 / 围栏 / 蜂鸣器照常）；< 3.20 V 深度保护（不开模组 / GNSS / 高压、不处理报警，每 600 s 醒来量一次）；回升 ≥ 3.40 V 回到不联网、≥ 3.50 V 恢复正常。报警 / 警戒的后台上报在低电量时直接丢弃。手动上报（IO0 双击）不受限制 |
+| `MQTT_PROTOCOL.md` / `_zh.md` | `bat.chg_st`、`bat.ichg_ma`、`reason = low_bat` |
+| `V1.1_TEST.md`（新） | V1.1 + 0.7.0 上板测试清单 |
+
+没改的：`MODEM_EN_ACTIVE_HIGH` 保持 1（深睡浮空告警本来就只在 =0 时打印）；12 V 开启后等 50 ms 没改（上板实测再定）；
+C_EN / Trig 下拉、IO0 上拉、LIS2DH12 双地址探测这些旧硬件的绕过代码保留。FleetManager 没改（新字段它会忽略，上板验证后再加显示）。
+
+---
+
 ## USB 口也能写设备编号（2026-12-25，已做逻辑单测，未用 ESP-IDF 编译 / 未上板）
 
 以前编号窗口（`id CT-001`）只听 UART0，只接 USB 口时写不了编号。现在上电时 USB 口的 `CT-DIAG>` 窗口也认 `id` 命令。

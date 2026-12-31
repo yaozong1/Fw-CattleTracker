@@ -20,6 +20,7 @@ typedef enum {
     CT_REASON_FENCE,          /* 围栏状态变了：出界报警 / 开始回来（returning）/ 解除（协议 v1.1） */
     CT_REASON_ALARM,          /* 报警期间的定期位置（0.6.2：在动 30 s / 静止 10 min / 电池低 5 min） */
     CT_REASON_STIM_TEST,      /* 只有 STIM_TEST 测试固件：一轮电击测试的结果（telemetry.stim_test） */
+    CT_REASON_LOW_BAT,        /* V1.1：电池低于 CT_LOWBAT_NET_V，之后不再联网（回升到 CT_LOWBAT_EXIT_V 恢复） */
 } ct_reason_t;
 
 typedef struct {

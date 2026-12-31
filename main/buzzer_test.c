@@ -17,8 +17,8 @@ static volatile int s_state;            /* 0 / 1 / 2 = 状态 1 / 2 / 3 */
 static void print_state(void)
 {
     static const char *const names[] = {
-        "状态 1/3：报警节奏 —— 蜂鸣器(IO46) 响 1 s / 停 2 s，CONN_LED 每秒亮 0.1 s",
-        "状态 2/3：蜂鸣器(IO46) 一直开 —— 量稳态电流、听音量",
+        "状态 1/3：报警节奏 —— 蜂鸣器（V1.1 IO18 / V1.0 IO46）响 1 s / 停 2 s，CONN_LED 每秒亮 0.1 s",
+        "状态 2/3：蜂鸣器（V1.1 IO18 / V1.0 IO46）一直开 —— 量稳态电流、听音量",
         "状态 3/3：全关 —— 量基线电流",
     };
     ESP_LOGW(TAG, "==================================================");
@@ -50,7 +50,7 @@ static void button_task(void *pv)
 void buzzer_test_start(void)
 {
     ESP_LOGW(TAG, "******** 蜂鸣器测试固件（BUZZER_TEST=1）：单击 IO0 切换状态 ********");
-    gpio_set_level(LED_ESP_PIN, 0);
+    buzzer_set(false);
     gpio_set_level(LED_CONN_PIN, 0);
     s_state = 0;
     print_state();
@@ -68,7 +68,7 @@ void buzzer_test_start(void)
         } else if (st == 1) {
             buz = 1;
         }
-        gpio_set_level(LED_ESP_PIN, buz);
+        buzzer_set(buz);
         gpio_set_level(LED_CONN_PIN, conn);
         if (st == 0 && buz != last) {
             ESP_LOGI(TAG, "蜂鸣器 %s", buz ? "响" : "停");

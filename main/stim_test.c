@@ -431,11 +431,11 @@ static void buzz(int seconds)
     int64_t t0 = now_us();
     while (now_us() - t0 < (int64_t)seconds * 1000000) {
         int64_t ms = (now_us() - t0) / 1000;
-        gpio_set_level(LED_ESP_PIN, (ms % per) < CT_ALARM_BUZ_ON_MS);
+        buzzer_set((ms % per) < CT_ALARM_BUZ_ON_MS);
         gpio_set_level(LED_CONN_PIN, (ms % CT_ALARM_CONN_PERIOD_MS) < CT_ALARM_CONN_ON_MS);
         vTaskDelay(pdMS_TO_TICKS(20));
     }
-    gpio_set_level(LED_ESP_PIN, 0);
+    buzzer_set(false);
     gpio_set_level(LED_CONN_PIN, 0);
 }
 
@@ -540,7 +540,7 @@ static void run_round(uint32_t n)
     ESP_LOGW(TAG, "模拟出界：上报 alarm（test）");
     send_report(CT_REASON_ALARM, r->pre.vbat_mv);
 
-    ESP_LOGW(TAG, "报警 %d s（ESP_LED 模拟蜂鸣器）", STIM_TEST_ALARM_S);
+    ESP_LOGW(TAG, "报警 %d s（蜂鸣器：V1.1 IO18 / V1.0 ESP_LED 模拟）", STIM_TEST_ALARM_S);
     buzz(STIM_TEST_ALARM_S);
 
     gnss_gga_epoch_t ep;

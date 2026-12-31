@@ -10,6 +10,10 @@ static const char *TAG = "BATTERY";
 // ADC校准特性
 esp_adc_cal_characteristics_t *adc_chars = NULL;
 
+#if CT_HW_REV >= 11
+static esp_adc_cal_characteristics_t s_iset_chars;   /* ADC2，ISET（IO16） */
+#endif
+
 void battery_init(void)
 {
     // Cattle_T：只有一路电池采样 IO1 (IBL, ADC1_CH0)
@@ -22,6 +26,33 @@ void battery_init(void)
     esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, adc_chars);
 
     ESP_LOGI(TAG, "ADC initialized on IO%d (ADC1_CH0) for battery/IBL", IBL_PIN);
+
+#if CT_HW_REV >= 11
+    /* 充电电流 ISET：满电流时约 1.2 V，用 6 dB 衰减（量程约 0~1.75 V） */
+    adc2_config_channel_atten((adc2_channel_t)CHG_ISET_ADC2_CH, ADC_ATTEN_DB_6);
+    esp_adc_cal_characterize(ADC_UNIT_2, ADC_ATTEN_DB_6, ADC_WIDTH_BIT_12, 1100, &s_iset_chars);
+    ESP_LOGI(TAG, "ADC2_CH%d on IO%d for charge current (ISET, R62 = %d ohm)",
+             CHG_ISET_ADC2_CH, CHG_ISET_PIN, CHG_ISET_R_OHM);
+#endif
+}
+
+int chg_current_ma(void)
+{
+#if CT_HW_REV >= 11
+    int sum = 0, n = 0;
+    for (int i = 0; i < 16; ++i) {
+        int raw = 0;
+        if (adc2_get_raw((adc2_channel_t)CHG_ISET_ADC2_CH, ADC_WIDTH_BIT_12, &raw) == ESP_OK) {
+            sum += raw;
+            n++;
+        }
+    }
+    if (n == 0) return -1;
+    uint32_t mv = esp_adc_cal_raw_to_voltage((uint32_t)(sum / n), &s_iset_chars);
+    return (int)((uint64_t)mv * CHG_ISET_K / CHG_ISET_R_OHM);   /* mV / Ω × 986 = mA */
+#else
+    return -1;
+#endif
 }
 
 uint32_t read_adc_raw(void)

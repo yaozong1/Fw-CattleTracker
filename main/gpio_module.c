@@ -7,6 +7,9 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#if CT_HW_REV >= 11 && CT_BUZZER_PASSIVE
+#include "driver/ledc.h"
+#endif
 
 static const char *TAG = "GPIO";
 
@@ -38,6 +41,44 @@ void gpio_init(void)
         gpio_config(&lc);
         gpio_set_level(leds[i], 0);
     }
+
+#if CT_HW_REV >= 11
+    /* ---- 蜂鸣器 IO18（V1.1）：先写低再切输出，不开内部上拉（板上 R110 下拉） ---- */
+    gpio_set_level(BUZZER_PIN, 0);
+    {
+        gpio_config_t bc = {
+            .pin_bit_mask = 1ULL << BUZZER_PIN,
+            .mode = GPIO_MODE_OUTPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        gpio_config(&bc);
+        gpio_set_level(BUZZER_PIN, 0);
+    }
+#if CT_BUZZER_PASSIVE
+    {
+        ledc_timer_config_t t = {
+            .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
+            .timer_num = LEDC_TIMER_1, .freq_hz = CT_BUZZER_FREQ_HZ, .clk_cfg = LEDC_AUTO_CLK,
+        };
+        ledc_timer_config(&t);
+        ledc_channel_config_t ch = {
+            .gpio_num = BUZZER_PIN, .speed_mode = LEDC_LOW_SPEED_MODE, .channel = LEDC_CHANNEL_1,
+            .timer_sel = LEDC_TIMER_1, .duty = 0, .hpoint = 0,
+        };
+        ledc_channel_config(&ch);
+    }
+#endif
+    /* ---- 充电检测 IO21 / IO26、充电电流 IO16：输入、浮空（读的时候才开上拉；IO16 交给 ADC） ---- */
+    {
+        const int ins[3] = { CHG_DET_PIN, CHG_DONE_PIN, CHG_ISET_PIN };
+        for (int i = 0; i < 3; ++i) {
+            gpio_set_direction(ins[i], GPIO_MODE_INPUT);
+            gpio_set_pull_mode(ins[i], GPIO_FLOATING);
+        }
+    }
+#endif
 
     /* ---- 按键 ---- */
     gpio_set_direction(BUTTON_PIN, GPIO_MODE_INPUT);
@@ -203,7 +244,8 @@ void deep_sleep_prepare_pins(void)
              MODEM_EN_PIN);
 #endif
 
-    // LED 关掉
+    // LED / 蜂鸣器关掉（V1.1 的 IO18 深睡期间靠 R110 下拉保持不响）
+    buzzer_set(false);
     gpio_set_level(LED_ESP_PIN, 0);
     gpio_set_level(LED_CONN_PIN, 0);
 
@@ -304,18 +346,67 @@ int gnss_get_3dfix_level(void)    { return gpio_get_level(GNSS_3DFIX_PIN); }
 int gnss_get_geofence_level(void) { return gpio_get_level(GNSS_GEOFENCE_PIN); }
 int gnss_get_jam_level(void)      { return gpio_get_level(GNSS_JAMIND_PIN); }
 
-/* 充电检测（0.6.0，hardware_config.h CHG_DET_PIN）：读的时候才开内部上拉，读完关掉（深睡不漏电） */
-int chg_det_read(void)
+/* 充电检测（hardware_config.h CHG_DET_PIN / CHG_DONE_PIN）：读的时候才开内部上拉，读完关掉（深睡不漏电） */
+#if CT_CHG_DET
+static int read_low_active(int pin)
+{
+    gpio_set_direction(pin, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(pin, GPIO_PULLUP_ONLY);
+    esp_rom_delay_us(300);
+    int lvl = gpio_get_level(pin);
+    gpio_set_pull_mode(pin, GPIO_FLOATING);
+    return lvl == 0 ? 1 : 0;
+}
+#endif
+
+chg_state_t chg_det_state(void)
 {
 #if CT_CHG_DET
-    gpio_set_direction(CHG_DET_PIN, GPIO_MODE_INPUT);
-    gpio_set_pull_mode(CHG_DET_PIN, GPIO_PULLUP_ONLY);
-    esp_rom_delay_us(300);
-    int lvl = gpio_get_level(CHG_DET_PIN);
-    gpio_set_pull_mode(CHG_DET_PIN, GPIO_FLOATING);
-    return lvl == 0 ? 1 : 0;
+    int chrg = read_low_active(CHG_DET_PIN);
+#if CT_HW_REV >= 11
+    int done = read_low_active(CHG_DONE_PIN);
+    if (chrg && done) {
+        ESP_LOGW(TAG, "充电检测：CHRG(IO%d) 和 DONE(IO%d) 都是低，不应出现", CHG_DET_PIN, CHG_DONE_PIN);
+        return CHG_ST_ERR;
+    }
+    if (done) return CHG_ST_FULL;
+#endif
+    return chrg ? CHG_ST_CHARGING : CHG_ST_NONE;
 #else
-    return -1;
+    return CHG_ST_NA;
+#endif
+}
+
+const char *chg_state_str(chg_state_t st)
+{
+    switch (st) {
+        case CHG_ST_CHARGING: return "chg";
+        case CHG_ST_FULL:     return "full";
+        case CHG_ST_ERR:      return "err";
+        case CHG_ST_NONE:     return "none";
+        default:              return "na";
+    }
+}
+
+int chg_det_read(void)
+{
+    chg_state_t st = chg_det_state();
+    if (st == CHG_ST_NA) return -1;
+    return st == CHG_ST_CHARGING ? 1 : 0;
+}
+
+/* ============ 蜂鸣器 ============ */
+void buzzer_set(bool on)
+{
+#if CT_HW_REV >= 11
+#if CT_BUZZER_PASSIVE
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, on ? 512 : 0);   /* 10 bit，50% 占空比 */
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+#else
+    gpio_set_level(BUZZER_PIN, on ? 1 : 0);
+#endif
+#else
+    gpio_set_level(LED_ESP_PIN, on ? 1 : 0);   /* V1.0：ESP_LED 模拟蜂鸣器 */
 #endif
 }
 
@@ -401,7 +492,11 @@ void light_sleep_keep_pins(void)
     const int pins[] = { MODEM_EN_PIN, MODEM_RESET_PIN, QT_POWER_PIN, MODEM_DTR_PIN, MODEM_UART_TX_PIN,
                          GNSS_EN_PIN, GNSS_RST_PIN, GNSS_UART_TX, LED_CONN_PIN, LED_ESP_PIN,
                          FENCE_CHARGE_EN_PIN, FENCE_TRIG_PIN, FENCE_12V_EN_PIN, FENCE_5V_ISO_EN_PIN,
-                         BUTTON_PIN, MODEM_RI_PIN, MOTION_SENSOR_INT1_PIN };
+                         BUTTON_PIN, MODEM_RI_PIN, MOTION_SENSOR_INT1_PIN,
+#if CT_HW_REV >= 11
+                         BUZZER_PIN,          /* 报警 light sleep 期间蜂鸣器电平要保持（否则被隔离，状态不受控） */
+#endif
+                       };
     for (size_t k = 0; k < sizeof(pins) / sizeof(pins[0]); ++k) gpio_sleep_sel_dis(pins[k]);
     gpio_set_pull_mode(BUTTON_PIN, GPIO_PULLUP_ONLY);
 }

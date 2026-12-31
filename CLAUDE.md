@@ -15,7 +15,8 @@ ESP32-S3 牛羊项圈：GNSS 定位 + LTE 上报 + 电子围栏高压块。
 
 | 分支 | 编出来的固件 |
 |---|---|
-| `p1-ext1-wake`（当前开发） | `p1-protocol` + 加速度计 ext1 唤醒（`CT_WAKE_EXT1 = 1`，见第 4 节） |
+| `TrackerV1.1_Fw`（当前开发，2026-12-25 起） | V1.1 硬件适配（`CT_HW_REV = 11`，给 V1.0 板子编时改 10）+ 软件低电量保护，固件 0.7.0-p1，见 `CHANGELIST.md` |
+| `p1-ext1-wake` | `p1-protocol` + 加速度计 ext1 唤醒（`CT_WAKE_EXT1 = 1`，见第 4 节） |
 | `p1-protocol` | **生产固件**，`FENCE_BENCH = 0`，按 `MQTT_PROTOCOL.md`（ct/v1）上报；每 60 s 轮询加速度计 |
 | `p0-bench` | P0 实验固件（`P0_BENCH = 1`），见那个分支里的 `P0_BENCH.md` |
 | `connect-fleet` | 围栏台架测试固件（`FENCE_BENCH = 1`），旧的 `fleet/<IMEI>/battery` 上报 |

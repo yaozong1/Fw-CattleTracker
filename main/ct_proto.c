@@ -205,6 +205,7 @@ const char *ct_reason_str(ct_reason_t r)
         case CT_REASON_FENCE:     return "fence";
         case CT_REASON_ALARM:     return "alarm";
         case CT_REASON_STIM_TEST: return "stim_test";
+        case CT_REASON_LOW_BAT:   return "low_bat";
         default:                  return "none";
     }
 }
@@ -321,10 +322,19 @@ static char *build_telemetry(const ct_report_t *r, int rssi_dbm, uint32_t seq)
     cJSON *b = cJSON_AddObjectToObject(o, "bat");
     cJSON_AddNumberToObject(b, "mv", (int)(r->vbat * 1000.0f + 0.5f));
     cJSON_AddNumberToObject(b, "soc", estimate_soc_from_voltage(r->vbat));
-    int chg = chg_det_read();
-    if (chg >= 0) {
-        cJSON_AddBoolToObject(b, "chg", chg == 1);
-        ESP_LOGI(TAG, "充电检测：IO4 %s → %s", chg ? "低" : "高", chg ? "正在充电" : "没在充电");
+    chg_state_t cst = chg_det_state();
+    if (cst != CHG_ST_NA) {
+        cJSON_AddBoolToObject(b, "chg", cst == CHG_ST_CHARGING);
+#if CT_HW_REV >= 11
+        /* V1.1：三态 + 充电电流（只在充电中带） */
+        cJSON_AddStringToObject(b, "chg_st", chg_state_str(cst));
+        int ma = (cst == CHG_ST_CHARGING) ? chg_current_ma() : -1;
+        if (ma >= 0) cJSON_AddNumberToObject(b, "ichg_ma", ma);
+        if (ma >= 0) ESP_LOGI(TAG, "充电检测：%s，充电电流 %d mA", chg_state_str(cst), ma);
+        else         ESP_LOGI(TAG, "充电检测：%s", chg_state_str(cst));
+#else
+        ESP_LOGI(TAG, "充电检测：IO%d → %s", CHG_DET_PIN, cst == CHG_ST_CHARGING ? "正在充电" : "没在充电");
+#endif
     }
 
     if (r->act_event) {

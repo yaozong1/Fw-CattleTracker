@@ -133,7 +133,7 @@ acknowledgement of what the device is now running.
 | `ts_src` | string | `gnss` (from RMC date+time this cycle) · `net` (modem network time this cycle) · `rtc` (device clock, set by an earlier `gnss`/`net` sync and kept running through deep sleep) · `none` (never synced since power-on) |
 | `boot` | int | Power-on counter (NVS). Increments on every cold boot / reset, not on deep-sleep wake |
 | `seq` | int | Message counter within this `boot`, starts at 1. Dedup key = (`id`, `boot`, `seq`) |
-| `reason` | string | `motion` · `heartbeat` · `boot` (first report after power-on) · `manual` (IO0 double-click) · `fence` (fence alarm entered or cleared, §5.4; before 0.6.0 also on `returning`) · `alarm` (fw ≥ 0.5.6: periodic position while alarming; fw ≥ 0.6.2: every 30 s while the animal moves, every 10 min while still, every 5 min on low battery) |
+| `reason` | string | `motion` · `heartbeat` · `boot` (first report after power-on) · `manual` (IO0 double-click) · `fence` (fence alarm entered or cleared, §5.4; before 0.6.0 also on `returning`) · `alarm` (fw ≥ 0.5.6: periodic position while alarming; fw ≥ 0.6.2: every 30 s while the animal moves, every 10 min while still, every 5 min on low battery) · `low_bat` (fw ≥ 0.7.0: battery fell below 3.40 V; sent once (no fix), after which the collar stops connecting until the battery is back to ≥ 3.50 V; below 3.20 V it only sleeps. On V1.1 the hardware cuts all power at about 3.07 V and powers up again at about 3.60 V — a long offline period followed by a `boot` report is expected) |
 | `gps` | object \| `null` | `null` when no fix was obtained this cycle |
 | `gps.lat` / `gps.lng` | number | degrees |
 | `gps.alt` | number | metres above MSL (from GGA); omitted if unavailable |
@@ -146,6 +146,8 @@ acknowledgement of what the device is now running.
 | `fix_fail` | bool | present and `true` only when a fix was attempted and timed out |
 | `bat.mv` / `bat.soc` | int | battery voltage (mV) / estimated state of charge (%) |
 | `bat.chg` | bool, optional | fw ≥ 0.6.0, boards with the charge-detect mod only: `true` = charger connected and charging. Absent on boards without the mod |
+| `bat.chg_st` | string, optional | fw ≥ 0.7.0, hardware V1.1 only (`status.hw = "Cattle_T-1.1"`): `chg` (charging) · `full` (charge complete) · `none` (no charger / charger has no output) · `err` (both CN3163 outputs low — should not happen). `bat.chg` is still sent (`true` only for `chg`) |
+| `bat.ichg_ma` | int, optional | fw ≥ 0.7.0, V1.1 only, only while `chg_st = "chg"`: charge current in mA, from the CN3163 ISET pin (I = V_ISET / R62 × 986, R62 = 2 kΩ → set point ≈ 590 mA). Shows the real current (lower in the CV phase, under thermal fold-back or weak sun) |
 | `act.event` | string | motion classification this cycle: `motion` · `still` · `doubt` |
 | `act.act_mg` | int | mean frame-to-frame acceleration delta over the 5 s window; `-1` = not sampled |
 | `act.still_min` | int | minutes since last `motion` classification |

@@ -1616,6 +1616,11 @@ static bool s_gnss_running;
 /* 0.6.2：加速度计已按「睡眠布防」配好（警戒里布防过）。报警在线等待时不再重新布防 */
 static bool s_acc_armed;
 
+/* V1.1 软件低电量保护（hardware_config.h CT_LOWBAT_*）。RTC：深睡保留，复位 / 欠压断电后从「正常」开始 */
+RTC_DATA_ATTR static uint8_t s_lowbat;            /* 0 正常 / 1 不联网 / 2 深度保护 */
+RTC_DATA_ATTR static bool    s_lowbat_reported;   /* 这次进入低电量后 low_bat 那条试过了（成功失败都算） */
+static bool s_lowbat_sleeping;                     /* 深度保护这一觉：不走报警 light sleep */
+
 
 /* ================= 后台上报任务（0.6.0 起；0.6.2 加队列和在线待命） =================
  * 警戒模式里判定每秒一次，不能被一次 15~60 s 的联网卡住，所以上报交给这个任务。
@@ -1788,6 +1793,11 @@ static void uploader_start(void)
 /* 投递一条上报。tr = 记到 tracking_policy 里的原因（心跳 / 动作限频按投递时刻算） */
 static void upload_post(const ct_report_t *rp, track_report_t tr)
 {
+    if (s_lowbat >= 1 && rp->reason != CT_REASON_LOW_BAT) {
+        ESP_LOGW("UPLOAD", "电池低（低电量保护 %d 档），不联网，丢掉 [%s]", s_lowbat, ct_reason_str(rp->reason));
+        track_note_report(tr, ct_mono_s());
+        return;
+    }
     uploader_start();
     up_req_t q = { .rp = *rp, .tr = tr, .fcode = fence_run_state_code(), .seq = 0 };
     xSemaphoreTake(s_up_mtx, portMAX_DELAY);
@@ -2235,7 +2245,7 @@ static void enter_deep_sleep_cycle(uint32_t seconds, bool arm_ext1, uint32_t hb_
      * 睡满或被晃醒后，再深睡 10 ms 马上醒 —— 醒来照常从 app_main 走一遍，读锁存位、判断要不要报。
      * 原来是长睡 A（ext1 开）才在 IO17 变高时提前结束；冷却 B 本来就不理会晃动，这里也一样。 */
     const uint32_t planned_s = seconds;
-    bool alarm_sleep = fence_run_alarm();
+    bool alarm_sleep = fence_run_alarm() && !s_lowbat_sleeping;   /* 低电量深度保护：不闪灯不响 */
     if (alarm_sleep && acc_armed) {
         /* 0.6.2：刚布防时可能锁一个假中断（见 alarm_hold），等 1 s 稳定再清掉，免得一睡就被「晃醒」 */
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -2500,6 +2510,46 @@ static void alarm_cycle(void)
  *   3) 不管有没有定位都上报 —— 定位失败时 gps=null + fix_fail
  *   4) GNSS 回 Backup，模组 QPOWD + 断轨，深睡
  * ================================================================ */
+/* ================= V1.1：软件低电量保护（hardware_config.h CT_LOWBAT_*） =================
+ * 每轮开头、模组关着时量一次电压，更新 s_lowbat：
+ *   0 正常 → < 3.40 → 1 不联网（进入时先发一条 low_bat）→ < 3.20 → 2 深度保护（只睡）
+ *   2 → ≥ 3.40 → 1；1 → ≥ 3.50 → 0 */
+static int lowbat_update(void)
+{
+    if (link_active() || modem_is_powered()) return s_lowbat;   /* 模组开着时电压被拉低，这一轮不判 */
+    float v = read_battery_voltage();
+    uint8_t old = s_lowbat, st = old;
+    if (v < CT_LOWBAT_DEEP_V)                          st = 2;
+    else if (st == 2 && v >= CT_LOWBAT_DEEP_EXIT_V)    st = (v >= CT_LOWBAT_EXIT_V) ? 0 : 1;
+    else if (st == 1 && v >= CT_LOWBAT_EXIT_V)         st = 0;
+    else if (st == 0 && v < CT_LOWBAT_NET_V)           st = 1;
+    static const char *const nm[] = { "正常", "不联网", "深度保护（只睡）" };
+    if (st != old) {
+        ESP_LOGW("LOWBAT", "电池 %.2f V：低电量保护 %s → %s", (double)v, nm[old], nm[st]);
+        if (st == 0) s_lowbat_reported = false;          /* 下次再进低电量还要报一次 */
+        s_lowbat = st;
+    } else if (st) {
+        ESP_LOGW("LOWBAT", "电池 %.2f V：低电量保护保持「%s」", (double)v, nm[st]);
+    }
+    return st;
+}
+
+static void lowbat_deep_sleep(void)
+{
+    ESP_LOGW("LOWBAT", "深度保护：不开模组 / GNSS / 高压，不处理报警，%d s 后再量电压", CT_LOWBAT_SLEEP_S);
+    buzzer_set(false);
+    fence_rails_enable(false);
+    gnss_ensure_standby_fast();
+    modem_power_enable(false);
+    s_lowbat_sleeping = true;
+#if ENABLE_DEEP_SLEEP
+    enter_deep_sleep_cycle(CT_LOWBAT_SLEEP_S, false, CT_LOWBAT_SLEEP_S);   /* 不返回 */
+#else
+    vTaskDelay(pdMS_TO_TICKS(CT_LOWBAT_SLEEP_S * 1000U));
+    s_lowbat_sleeping = false;
+#endif
+}
+
 void gps_mqtt_cycle_task(void* pv)
 {
     const ct_cfg_t *c = ct_cfg();
@@ -2513,9 +2563,17 @@ void gps_mqtt_cycle_task(void* pv)
         bool powered_modem = false;
         bool woke_gnss     = false;
 
+        /* ---- 0a) 低电量保护（V1.1）：深度保护只睡；刚进低电量先报一条 low_bat ---- */
+        int  lb = lowbat_update();
+        bool lowbat_rpt = (lb >= 1 && !s_lowbat_reported);
+        if (lb == 2 && !lowbat_rpt) {
+            lowbat_deep_sleep();
+            continue;
+        }
+
         /* ---- 0) 报警中：报警流程（0.6.2 方案 2，见 alarm_cycle） ---- */
         fence_run_sync();
-        if (fence_run_alarm()) {
+        if (!lowbat_rpt && fence_run_alarm()) {
             alarm_cycle();
             continue;
         }
@@ -2535,6 +2593,12 @@ void gps_mqtt_cycle_task(void* pv)
             ESP_LOGI("TRACK", "睡眠窗口全程静止，跳过 %d ms 采样", MOTION_WINDOW_MS);
         }
         track_output_t td = track_decide(ti);
+        if (lowbat_rpt) {
+            /* 低电量那一条：不定位，马上报（借用心跳的记账，免得紧接着又报心跳） */
+            td.do_gnss = false;
+            if (td.report == TRACK_RPT_NONE) td.report = TRACK_RPT_HEARTBEAT;
+            ESP_LOGW("LOWBAT", "进入低电量：发一条 low_bat（不定位），之后不再联网");
+        }
 
         ESP_LOGW("TRACK", "第 %lu 轮｜锁存=%d 活动=%d mg -> %s%s｜%s%s",
                  (unsigned long)track_cycles(), (int)ti.latched, ti.activity_mg,
@@ -2561,6 +2625,7 @@ void gps_mqtt_cycle_task(void* pv)
             .vbat       = 0.0f,
             .fix_s      = -1.0f,
         };
+        if (lowbat_rpt) rp.reason = CT_REASON_LOW_BAT;
 
         /* ---- 2) 定位 ---- */
         if (td.do_gnss) {
@@ -2650,7 +2715,12 @@ void gps_mqtt_cycle_task(void* pv)
         }
 
         /* ---- 3) 上报：不管有没有定位 ---- */
+        bool skip_net = (lb >= 1 && !lowbat_rpt);
+        if (skip_net) {
+            ESP_LOGW("LOWBAT", "电池低（低电量保护），本轮不联网（[%s] 不发）", ct_reason_str(rp.reason));
+        }
 #if ENABLE_MQTT
+        if (!skip_net) {
         modem_bus_lock(portMAX_DELAY);          /* 独占模组，手动上报会让路 */
         battery_snapshot_idle();                /* 模组上电前的空载电压 */
         rp.vbat = s_vbat_idle;
@@ -2670,10 +2740,12 @@ void gps_mqtt_cycle_task(void* pv)
         bool pub_ok = ct_report(&rp);
         track_note_publish(pub_ok);
         if (pub_ok) fence_run_note_reported();
+        if (lowbat_rpt) s_lowbat_reported = true;   /* 只试一次 */
         seq_report(pub_ok ? "上报（成功）" : "上报（失败）");
 #if ENABLE_DEEP_SLEEP
         if (pub_ok) { app_note_publish_ok(); }
 #endif
+        }   /* !skip_net */
 #endif
         /* 失败也记一次：没信号时每 check_s 重试会把电池耗光，等下一个心跳 / 动作再试 */
         track_note_report(td.report, ti.now_s);

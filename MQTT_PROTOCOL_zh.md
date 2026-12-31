@@ -123,7 +123,7 @@ fence / all/fence：订阅、读出，然后退订
 | `ts_src` | string | `gnss`（本轮来自 RMC 的日期 + 时间）· `net`（本轮来自模组网络时间）· `rtc`（设备时钟：之前用 `gnss`/`net` 校准过，深睡期间一直在走）· `none`（上电以来从没校准过） |
 | `boot` | int | 上电计数（存 NVS）。每次冷启动 / 复位加 1，深睡唤醒不加 |
 | `seq` | int | 本次上电内的消息序号，从 1 开始。去重键 =（`id`, `boot`, `seq`） |
-| `reason` | string | `motion`（有动作）· `heartbeat`（心跳）· `boot`（上电后第一次上报）· `manual`（IO0 双击）· `fence`（进入报警 / 解除，§5.4；0.6.0 以前开始回来也报）· `alarm`（固件 ≥ 0.5.6：报警期间的定期位置；≥ 0.6.2：在动每 30 秒、静止每 10 分钟、电池低每 5 分钟） |
+| `reason` | string | `motion`（有动作）· `heartbeat`（心跳）· `boot`（上电后第一次上报）· `manual`（IO0 双击）· `fence`（进入报警 / 解除，§5.4；0.6.0 以前开始回来也报）· `alarm`（固件 ≥ 0.5.6：报警期间的定期位置；≥ 0.6.2：在动每 30 秒、静止每 10 分钟、电池低每 5 分钟）· `low_bat`（固件 ≥ 0.7.0：电池低于 3.40 V，发一次（不定位），之后不再联网，回升到 3.50 V 以上恢复；低于 3.20 V 只睡。V1.1 硬件在约 3.07 V 直接断电、充到约 3.60 V 才重新上电 —— 期间长时间离线、恢复后报 `boot` 都是正常现象） |
 | `gps` | object \| `null` | 本轮没拿到定位时为 `null` |
 | `gps.lat` / `gps.lng` | number | 度 |
 | `gps.alt` | number | 海拔（米，来自 GGA）；拿不到时省略 |
@@ -136,6 +136,8 @@ fence / all/fence：订阅、读出，然后退订
 | `fix_fail` | bool | 只有在尝试了定位但超时时才出现，值为 `true` |
 | `bat.mv` / `bat.soc` | int | 电池电压（mV）/ 估算电量（%） |
 | `bat.chg` | bool，可选 | 固件 ≥ 0.6.0，只有改了充电检测的板子才有：`true` = 接着充电器、正在充电 |
+| `bat.chg_st` | string，可选 | 固件 ≥ 0.7.0，只有 V1.1 硬件（`status.hw = "Cattle_T-1.1"`）：`chg`（充电中）· `full`（充满）· `none`（没接充电器 / 充电器没输出）· `err`（CN3163 两个输出都低，不应出现）。`bat.chg` 照常发（只有 `chg` 时为 `true`） |
+| `bat.ichg_ma` | int，可选 | 固件 ≥ 0.7.0，只有 V1.1，只在 `chg_st = "chg"` 时带：充电电流（mA），由 CN3163 ISET 脚换算（I = V_ISET / R62 × 986，R62 = 2 kΩ → 设定约 590 mA）。反映实际电流（恒压段、过温降流、太阳弱时会变小） |
 | `act.event` | string | 本轮运动判定：`motion` · `still` · `doubt` |
 | `act.act_mg` | int | 5 秒窗口内相邻帧加速度差的平均值；`-1` = 本轮没采样 |
 | `act.still_min` | int | 距上一次判定为 `motion` 过了多少分钟 |
