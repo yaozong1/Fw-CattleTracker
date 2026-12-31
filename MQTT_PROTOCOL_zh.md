@@ -134,10 +134,10 @@ fence / all/fence：订阅、读出，然后退订
 | `gps.fix_s` | number，可选 | 固件 ≥ 0.5.6：上报的这个点是 GNSS 唤醒后第几秒取的。快速定位时等于 `ttff_s`（实际约 5~7 s）；警戒模式（固件 ≥ 0.6.0）里是 GNSS 开了多久；固件 0.5.6 延长定位时等于 `ext_s`。误差随唤醒后的时间变小，这是判断这个点可能偏多少的最好线索 |
 | `gps.ext` | bool，可选 | 只有固件 0.5.6：`true` = 这个位置是延长定位最后 10 秒的中位位置（§5.4），不是第一次快速定位 |
 | `fix_fail` | bool | 只有在尝试了定位但超时时才出现，值为 `true` |
-| `bat.mv` / `bat.soc` | int | 电池电压（mV）/ 估算电量（%） |
+| `bat.mv` / `bat.soc` | int | 电池电压（mV）/ 估算电量（%）。固件 ≥ 0.7.0、V1.1：充电中 `mv` 已经补偿过（原始读数减 充电电流 × 内阻），`soc` 按它算 |
 | `bat.chg` | bool，可选 | 固件 ≥ 0.6.0，只有改了充电检测的板子才有：`true` = 接着充电器、正在充电 |
 | `bat.chg_st` | string，可选 | 固件 ≥ 0.7.0，只有 V1.1 硬件（`status.hw = "Cattle_T-1.1"`）：`chg`（充电中）· `full`（充满）· `none`（没接充电器 / 充电器没输出）· `err`（CN3163 两个输出都低，不应出现）。`bat.chg` 照常发（只有 `chg` 时为 `true`） |
-| `bat.mv_ocv` | int，可选 | 固件 ≥ 0.7.0，只有 V1.1、只在充电中带：`bat.mv` 减去 充电电流 × 内阻（`VBAT_R_INT_MOHM`，未实测前按 150 mΩ）—— 估算的开路电压。充电中 `bat.soc` 按这个值算 |
+| `bat.mv_raw` | int，可选 | 固件 ≥ 0.7.0，只有 V1.1、只在充电中带：补偿前的原始 ADC 电池读数。`bat.mv = mv_raw − ichg_ma × R`（`VBAT_R_INT_MOHM`，未实测前按 150 mΩ） |
 | `bat.ichg_ma` | int，可选 | 固件 ≥ 0.7.0，只有 V1.1，只在 `chg_st = "chg"` 时带：充电电流（mA），由 CN3163 ISET 脚换算（I = V_ISET / R62 × 986，R62 = 1.2 kΩ → 设定约 990 mA）。反映实际电流（恒压段、过温降流、太阳弱时会变小） |
 | `act.event` | string | 本轮运动判定：`motion` · `still` · `doubt` |
 | `act.act_mg` | int | 5 秒窗口内相邻帧加速度差的平均值；`-1` = 本轮没采样 |

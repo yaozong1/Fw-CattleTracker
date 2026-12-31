@@ -325,10 +325,11 @@ static char *build_telemetry(const ct_report_t *r, int rssi_dbm, uint32_t seq)
 #if CT_HW_REV >= 11
     if (cst == CHG_ST_CHARGING) ma = chg_current_ma();
 #endif
-    /* 充电中：SOC 用扣掉 I × R 之后的电压（hardware_config.h VBAT_R_INT_MOHM）；bat.mv 仍报原始值 */
+    /* 充电中：bat.mv 和 SOC 都用扣掉 I × R 之后的电压（hardware_config.h VBAT_R_INT_MOHM）；
+     * 原始读数另放 bat.mv_raw（只在充电中带） */
     float v_ocv = battery_ocv_from(r->vbat, ma);
-    cJSON_AddNumberToObject(b, "mv", (int)(r->vbat * 1000.0f + 0.5f));
-    if (ma > 0) cJSON_AddNumberToObject(b, "mv_ocv", (int)(v_ocv * 1000.0f + 0.5f));
+    cJSON_AddNumberToObject(b, "mv", (int)(v_ocv * 1000.0f + 0.5f));
+    if (ma > 0) cJSON_AddNumberToObject(b, "mv_raw", (int)(r->vbat * 1000.0f + 0.5f));
     cJSON_AddNumberToObject(b, "soc", estimate_soc_from_voltage(v_ocv));
     if (cst != CHG_ST_NA) {
         cJSON_AddBoolToObject(b, "chg", cst == CHG_ST_CHARGING);

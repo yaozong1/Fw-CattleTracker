@@ -144,10 +144,10 @@ acknowledgement of what the device is now running.
 | `gps.fix_s` | number, optional | fw ≥ 0.5.6: seconds after the GNSS wake at which the reported position was taken. For a quick fix it equals `ttff_s` (in practice 5–7 s); in watch mode (fw ≥ 0.6.0) it is the time since GNSS was switched on; fw 0.5.6 extended fixes used `ext_s`. Error shrinks with time after wake, so this is the best available hint of how far off the point may be |
 | `gps.ext` | bool, optional | fw 0.5.6 only: `true` = the position is the median of the last 10 s of an extended fix (§5.4), not the first quick fix |
 | `fix_fail` | bool | present and `true` only when a fix was attempted and timed out |
-| `bat.mv` / `bat.soc` | int | battery voltage (mV) / estimated state of charge (%) |
+| `bat.mv` / `bat.soc` | int | battery voltage (mV) / estimated state of charge (%). fw ≥ 0.7.0 on V1.1: while charging, `mv` is already compensated (raw reading minus charge current × internal resistance) and `soc` is computed from it |
 | `bat.chg` | bool, optional | fw ≥ 0.6.0, boards with the charge-detect mod only: `true` = charger connected and charging. Absent on boards without the mod |
 | `bat.chg_st` | string, optional | fw ≥ 0.7.0, hardware V1.1 only (`status.hw = "Cattle_T-1.1"`): `chg` (charging) · `full` (charge complete) · `none` (no charger / charger has no output) · `err` (both CN3163 outputs low — should not happen). `bat.chg` is still sent (`true` only for `chg`) |
-| `bat.mv_ocv` | int, optional | fw ≥ 0.7.0, V1.1, only while charging: `bat.mv` minus charge current × internal resistance (`VBAT_R_INT_MOHM`, 150 mΩ until measured) — estimated open-circuit voltage. `bat.soc` is computed from this value while charging |
+| `bat.mv_raw` | int, optional | fw ≥ 0.7.0, V1.1, only while charging: the raw ADC battery reading before compensation. `bat.mv = mv_raw − ichg_ma × R` (`VBAT_R_INT_MOHM`, 150 mΩ until measured) |
 | `bat.ichg_ma` | int, optional | fw ≥ 0.7.0, V1.1 only, only while `chg_st = "chg"`: charge current in mA, from the CN3163 ISET pin (I = V_ISET / R62 × 986, R62 = 1.2 kΩ → set point ≈ 990 mA). Shows the real current (lower in the CV phase, under thermal fold-back or weak sun) |
 | `act.event` | string | motion classification this cycle: `motion` · `still` · `doubt` |
 | `act.act_mg` | int | mean frame-to-frame acceleration delta over the 5 s window; `-1` = not sampled |

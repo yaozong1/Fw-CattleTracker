@@ -13,7 +13,7 @@
 |---|---|
 | `hardware_config.h` | `VBAT_R_INT_MOHM`（先按 150 mΩ，实测后改） |
 | `battery_module.c/.h` | `battery_ocv_from(v, ichg_ma)` = v − ichg × R（没在充电时原样返回） |
-| `ct_proto.c` | `bat.soc` 用补偿后的电压算；充电中多带 `bat.mv_ocv`；`bat.mv` 仍是原始值 |
+| `ct_proto.c` | 充电中 `bat.mv` 上报补偿后的电压、`bat.soc` 也按它算；原始读数放 `bat.mv_raw`（只在充电中带） |
 | `mqtt_module.c` | 低电量保护用补偿后的电压判断（晒太阳时不会误判「电回来了」） |
 
 没改：警戒入口的 3.50 V（`CT_WATCH_VBAT_MIN`）仍用原始电压。

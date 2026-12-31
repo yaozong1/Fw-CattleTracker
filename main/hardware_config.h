@@ -147,7 +147,7 @@
  * 开路电压 ≈ 测得电压 − 充电电流（ISET）× VBAT_R_INT_MOHM。
  * R = 电池内阻 + 连接器 + 走线，先按 150 mΩ，实测后改：
  *   充电中记 bat.mv 和 ichg_ma → 拔充电器等 5~10 s 再读电压 → R = ΔV / I。
- * 只用于 SOC 和低电量保护的判断；bat.mv 照样报原始值，充电时另带 bat.mv_ocv。 */
+ * 用于上报的 bat.mv、SOC 和低电量保护的判断；充电时原始读数另带 bat.mv_raw。 */
 #ifndef VBAT_R_INT_MOHM
 #define VBAT_R_INT_MOHM 150
 #endif
