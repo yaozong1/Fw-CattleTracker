@@ -11,7 +11,7 @@
 
 | 文件 | 改动 |
 |---|---|
-| `hardware_config.h` | `VBAT_R_INT_MOHM`（先按 150 mΩ，实测后改） |
+| `hardware_config.h` | `VBAT_R_INT_MOHM` = 80 mΩ（CT-004 实测：973 mA 时 3.816 V → 拔充电器 3.74 V，≈ 78 mΩ） |
 | `battery_module.c/.h` | `battery_ocv_from(v, ichg_ma)` = v − ichg × R（没在充电时原样返回） |
 | `ct_proto.c` | 充电中 `bat.mv` 上报补偿后的电压、`bat.soc` 也按它算；原始读数放 `bat.mv_raw`（只在充电中带） |
 | `mqtt_module.c` | 低电量保护用补偿后的电压判断（晒太阳时不会误判「电回来了」） |
