@@ -36,6 +36,12 @@ void battery_init(void)
 #endif
 }
 
+float battery_ocv_from(float v, int ichg_ma)
+{
+    if (ichg_ma <= 0) return v;
+    return v - (float)ichg_ma * (float)VBAT_R_INT_MOHM / 1.0e6f;   /* mA × mΩ = µV */
+}
+
 int chg_current_ma(void)
 {
 #if CT_HW_REV >= 11

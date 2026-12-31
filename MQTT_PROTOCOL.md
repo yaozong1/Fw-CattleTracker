@@ -147,7 +147,8 @@ acknowledgement of what the device is now running.
 | `bat.mv` / `bat.soc` | int | battery voltage (mV) / estimated state of charge (%) |
 | `bat.chg` | bool, optional | fw ≥ 0.6.0, boards with the charge-detect mod only: `true` = charger connected and charging. Absent on boards without the mod |
 | `bat.chg_st` | string, optional | fw ≥ 0.7.0, hardware V1.1 only (`status.hw = "Cattle_T-1.1"`): `chg` (charging) · `full` (charge complete) · `none` (no charger / charger has no output) · `err` (both CN3163 outputs low — should not happen). `bat.chg` is still sent (`true` only for `chg`) |
-| `bat.ichg_ma` | int, optional | fw ≥ 0.7.0, V1.1 only, only while `chg_st = "chg"`: charge current in mA, from the CN3163 ISET pin (I = V_ISET / R62 × 986, R62 = 2 kΩ → set point ≈ 590 mA). Shows the real current (lower in the CV phase, under thermal fold-back or weak sun) |
+| `bat.mv_ocv` | int, optional | fw ≥ 0.7.0, V1.1, only while charging: `bat.mv` minus charge current × internal resistance (`VBAT_R_INT_MOHM`, 150 mΩ until measured) — estimated open-circuit voltage. `bat.soc` is computed from this value while charging |
+| `bat.ichg_ma` | int, optional | fw ≥ 0.7.0, V1.1 only, only while `chg_st = "chg"`: charge current in mA, from the CN3163 ISET pin (I = V_ISET / R62 × 986, R62 = 1.2 kΩ → set point ≈ 990 mA). Shows the real current (lower in the CV phase, under thermal fold-back or weak sun) |
 | `act.event` | string | motion classification this cycle: `motion` · `still` · `doubt` |
 | `act.act_mg` | int | mean frame-to-frame acceleration delta over the 5 s window; `-1` = not sampled |
 | `act.still_min` | int | minutes since last `motion` classification |

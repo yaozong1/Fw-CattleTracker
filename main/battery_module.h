@@ -14,6 +14,9 @@ uint32_t read_adc_voltage_mv(void);
 /* 充电电流（V1.1：CN3163 ISET → IO16 / ADC2_CH5），mA；V1.0 或读失败返回 -1。只在充电中有意义 */
 int chg_current_ma(void);
 
+/* 充电补偿：v − ichg_ma × VBAT_R_INT_MOHM。ichg_ma < 0（没在充电 / V1.0）时原样返回 */
+float battery_ocv_from(float v, int ichg_ma);
+
 // IBL (IO1) —— Cattle_T 上电池分压与 IBL 共用同一路 ADC
 uint32_t read_ibl_raw(void);
 uint32_t read_ibl_voltage_mv(void);

@@ -320,17 +320,24 @@ static char *build_telemetry(const ct_report_t *r, int rssi_dbm, uint32_t seq)
     }
 
     cJSON *b = cJSON_AddObjectToObject(o, "bat");
-    cJSON_AddNumberToObject(b, "mv", (int)(r->vbat * 1000.0f + 0.5f));
-    cJSON_AddNumberToObject(b, "soc", estimate_soc_from_voltage(r->vbat));
     chg_state_t cst = chg_det_state();
+    int ma = -1;
+#if CT_HW_REV >= 11
+    if (cst == CHG_ST_CHARGING) ma = chg_current_ma();
+#endif
+    /* 充电中：SOC 用扣掉 I × R 之后的电压（hardware_config.h VBAT_R_INT_MOHM）；bat.mv 仍报原始值 */
+    float v_ocv = battery_ocv_from(r->vbat, ma);
+    cJSON_AddNumberToObject(b, "mv", (int)(r->vbat * 1000.0f + 0.5f));
+    if (ma > 0) cJSON_AddNumberToObject(b, "mv_ocv", (int)(v_ocv * 1000.0f + 0.5f));
+    cJSON_AddNumberToObject(b, "soc", estimate_soc_from_voltage(v_ocv));
     if (cst != CHG_ST_NA) {
         cJSON_AddBoolToObject(b, "chg", cst == CHG_ST_CHARGING);
 #if CT_HW_REV >= 11
         /* V1.1：三态 + 充电电流（只在充电中带） */
         cJSON_AddStringToObject(b, "chg_st", chg_state_str(cst));
-        int ma = (cst == CHG_ST_CHARGING) ? chg_current_ma() : -1;
         if (ma >= 0) cJSON_AddNumberToObject(b, "ichg_ma", ma);
-        if (ma >= 0) ESP_LOGI(TAG, "充电检测：%s，充电电流 %d mA", chg_state_str(cst), ma);
+        if (ma >= 0) ESP_LOGI(TAG, "充电检测：%s，充电电流 %d mA，电压 %.3f V → 补偿后 %.3f V（R = %d mΩ）",
+                              chg_state_str(cst), ma, (double)r->vbat, (double)v_ocv, VBAT_R_INT_MOHM);
         else         ESP_LOGI(TAG, "充电检测：%s", chg_state_str(cst));
 #else
         ESP_LOGI(TAG, "充电检测：IO%d → %s", CHG_DET_PIN, cst == CHG_ST_CHARGING ? "正在充电" : "没在充电");

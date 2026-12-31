@@ -4,6 +4,22 @@
 
 ---
 
+## 充电时电压补偿 I × R（2026-12-31，编译通过，未上板）
+
+充电中端电压被 I × R 抬高（约 990 mA × 0.15 Ω ≈ 150 mV），SOC 和低电量判断会偏乐观。
+同时 `CHG_ISET_R_OHM` 2000 → 1200（R62 已改成 1.2 kΩ，设定充电电流约 0.99 A）。
+
+| 文件 | 改动 |
+|---|---|
+| `hardware_config.h` | `VBAT_R_INT_MOHM`（先按 150 mΩ，实测后改） |
+| `battery_module.c/.h` | `battery_ocv_from(v, ichg_ma)` = v − ichg × R（没在充电时原样返回） |
+| `ct_proto.c` | `bat.soc` 用补偿后的电压算；充电中多带 `bat.mv_ocv`；`bat.mv` 仍是原始值 |
+| `mqtt_module.c` | 低电量保护用补偿后的电压判断（晒太阳时不会误判「电回来了」） |
+
+没改：警戒入口的 3.50 V（`CT_WATCH_VBAT_MIN`）仍用原始电压。
+
+---
+
 ## 0.7.0-p1：V1.1 硬件适配 + 软件低电量保护（2026-12-25，分支 `TrackerV1.1_Fw`，ESP-IDF 5.3.2 编译通过，未上板）
 
 依据：`TODO.md` 1.0 节、KiCad `p1.1`（逐脚核对 U25：和 V1.0 比只多了 IO16 / IO18 / IO21 / IO26 四个网络，其余不变）。

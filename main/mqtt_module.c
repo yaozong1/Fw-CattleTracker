@@ -2517,7 +2517,13 @@ static void alarm_cycle(void)
 static int lowbat_update(void)
 {
     if (link_active() || modem_is_powered()) return s_lowbat;   /* 模组开着时电压被拉低，这一轮不判 */
-    float v = read_battery_voltage();
+    float v_raw = read_battery_voltage();
+    int   ma = -1;
+#if CT_HW_REV >= 11
+    if (chg_det_state() == CHG_ST_CHARGING) ma = chg_current_ma();
+#endif
+    float v = battery_ocv_from(v_raw, ma);   /* 充电中扣掉 I × R，免得一晒太阳就误判「电回来了」 */
+    if (ma > 0) ESP_LOGI("LOWBAT", "充电中 %d mA：%.2f V → 补偿后 %.2f V", ma, (double)v_raw, (double)v);
     uint8_t old = s_lowbat, st = old;
     if (v < CT_LOWBAT_DEEP_V)                          st = 2;
     else if (st == 2 && v >= CT_LOWBAT_DEEP_EXIT_V)    st = (v >= CT_LOWBAT_EXIT_V) ? 0 : 1;

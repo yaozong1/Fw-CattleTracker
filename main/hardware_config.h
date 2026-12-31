@@ -143,6 +143,14 @@
 #ifndef VBAT_FULL_V
 #define VBAT_FULL_V 4.15f
 #endif
+/* 充电时的电压补偿（V1.1，2026-12-31）：充电中端电压被 I × R 抬高，
+ * 开路电压 ≈ 测得电压 − 充电电流（ISET）× VBAT_R_INT_MOHM。
+ * R = 电池内阻 + 连接器 + 走线，先按 150 mΩ，实测后改：
+ *   充电中记 bat.mv 和 ichg_ma → 拔充电器等 5~10 s 再读电压 → R = ΔV / I。
+ * 只用于 SOC 和低电量保护的判断；bat.mv 照样报原始值，充电时另带 bat.mv_ocv。 */
+#ifndef VBAT_R_INT_MOHM
+#define VBAT_R_INT_MOHM 150
+#endif
 
 /* ---------------- 运动传感器 LIS2DH12TR ---------------- */
 #ifndef MOTION_SENSOR_SDA_PIN
@@ -205,7 +213,7 @@
 #define CHG_DONE_PIN 26              // IO26 <- DONE_DET（CN3163 ~DONE）。没开 PSRAM，IO26 是普通 GPIO
 #endif
 /* 充电电流：CN3163 ISET → IO16（ADC2_CH5）。I(mA) = V_ISET(mV) / R62(Ω) × 986。
- * R62 现在 2 kΩ（设定约 0.59 A，满电流时 V_ISET ≈ 1.2 V）。只在充电中有意义。
+ * R62 现在 1.2 kΩ（2026-12-31 由 2 kΩ 改，设定约 0.99 A，满电流时 V_ISET ≈ 1.2 V）。只在充电中有意义。
  * ADC2：以后开 Wi-Fi 会冲突，现在不用 Wi-Fi，没影响。 */
 #ifndef CHG_ISET_PIN
 #define CHG_ISET_PIN 16
@@ -214,7 +222,7 @@
 #define CHG_ISET_ADC2_CH 5           // ADC2_CHANNEL_5 = GPIO16
 #endif
 #ifndef CHG_ISET_R_OHM
-#define CHG_ISET_R_OHM 2000          // R62
+#define CHG_ISET_R_OHM 1200          // R62（V1.1 第一批改成 1.2 kΩ；以前 2 kΩ）
 #endif
 #ifndef CHG_ISET_K
 #define CHG_ISET_K 986               // CN3163 规格书系数
