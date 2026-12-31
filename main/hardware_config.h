@@ -627,10 +627,12 @@
 #define STIM_TEST_ALARM_S 10              // 放电前报警（蜂鸣器）多久
 #endif
 #ifndef STIM_TEST_SHOTS
-#define STIM_TEST_SHOTS 10                // 每轮几连发（和验收的 `f burst 10 1` 一样）
+#define STIM_TEST_SHOTS 10                // 每轮几连发（台架对照：`f burst 10 100`）
 #endif
 #ifndef STIM_TEST_SHOT_INTERVAL_MS
-#define STIM_TEST_SHOT_INTERVAL_MS 1      // 两发起点的最小间隔；1 = 充满就打（约 5 ms 一发）
+/* 2026-12-31 由 1 改 100：空载时 1 ms 间隔第 2 发充电超时（可控硅来不及关断 / C51 振荡后反向），
+ * 台架 `f burst 5 100` 空载通过。100 ms 一发 → 10 发约 0.9 s */
+#define STIM_TEST_SHOT_INTERVAL_MS 100    // 两发起点的最小间隔
 #endif
 #ifndef STIM_TEST_ARM_S
 #define STIM_TEST_ARM_S 60                // 单击 arm 后多久内有效
